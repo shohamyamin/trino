@@ -75,6 +75,7 @@ public class OptimizerConfig
     private DistinctAggregationsStrategy distinctAggregationsStrategy;
     private boolean preferPartialAggregation = true;
     private boolean mergeCrossJoinedGlobalAggregations = true;
+    private boolean shareCommonFragments = true;
     private boolean pushAggregationThroughOuterJoin = true;
     private boolean enableIntermediateAggregations;
     private boolean pushPartialAggregationThroughJoin = true;
@@ -532,6 +533,19 @@ public class OptimizerConfig
     public OptimizerConfig setMergeCrossJoinedGlobalAggregations(boolean mergeCrossJoinedGlobalAggregations)
     {
         this.mergeCrossJoinedGlobalAggregations = mergeCrossJoinedGlobalAggregations;
+        return this;
+    }
+
+    public boolean isShareCommonFragments()
+    {
+        return shareCommonFragments;
+    }
+
+    @Config("optimizer.share-common-fragments")
+    @ConfigDescription("Compute identical plan fragments, e.g. copies of a common table expression, once and share the output with all consumers")
+    public OptimizerConfig setShareCommonFragments(boolean shareCommonFragments)
+    {
+        this.shareCommonFragments = shareCommonFragments;
         return this;
     }
 
