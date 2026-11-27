@@ -20,10 +20,12 @@ import io.trino.block.BlockAssertions;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -662,6 +664,48 @@ public class TestGroupByHash
         // Cardinality above Short.MAX_VALUE
         Page lowCardinalityHugeDictionaryPage = new Page(bigintSmallDictionaryBlock, bigintHugeDictionaryBlock);
         assertGroupByHashWork(lowCardinalityHugeDictionaryPage, ImmutableList.of(BIGINT, BIGINT), FlatGroupByHash.GetNonDictionaryGroupIdsWork.class);
+    }
+
+    @Test
+    public void testShouldCacheHashValue()
+    {
+        assertThat(shouldCacheHashValue(false, ImmutableList.of(BIGINT))).isFalse();
+        assertThat(shouldCacheHashValue(false, ImmutableList.of(BIGINT, BIGINT))).isFalse();
+        assertThat(shouldCacheHashValue(false, ImmutableList.of(BIGINT, BIGINT, BIGINT))).isTrue();
+        assertThat(shouldCacheHashValue(true, ImmutableList.of(BIGINT))).isTrue();
+        assertThat(shouldCacheHashValue(false, ImmutableList.of(new ArrayType(BIGINT)))).isTrue();
+
+        // hashing and comparing a variable width value reads all of its bytes
+        assertThat(shouldCacheHashValue(false, ImmutableList.of(VARCHAR))).isTrue();
+        assertThat(shouldCacheHashValue(false, ImmutableList.of(BIGINT, VARCHAR))).isTrue();
+        assertThat(shouldCacheHashValue(false, ImmutableList.of(VARCHAR, VARCHAR))).isTrue();
+    }
+
+    @Test
+    public void testVarcharGroupIdsWithAndWithoutCachedHash()
+    {
+        // enough groups to rehash several times, with repeated, null and long values
+        int positionCount = 100_000;
+        BlockBuilder builder = VARCHAR.createBlockBuilder(null, positionCount);
+        for (int i = 0; i < positionCount; i++) {
+            if (i % 1000 == 999) {
+                builder.appendNull();
+            }
+            else {
+                VARCHAR.writeString(builder, (i % 20_000) + (i % 7 == 0 ? "-" + "x".repeat(100) : ""));
+            }
+        }
+        Page page = new Page(builder.build());
+
+        int[][] groupIds = new int[2][];
+        int[] groupCounts = new int[2];
+        for (int i = 0; i < 2; i++) {
+            GroupByHash groupByHash = createGroupByHash(ImmutableList.of(VARCHAR), i == 0, 1, false, new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())), NOOP);
+            groupIds[i] = getGroupIds(groupByHash, page);
+            groupCounts[i] = groupByHash.getGroupCount();
+        }
+        assertThat(groupCounts[0]).isEqualTo(groupCounts[1]);
+        assertThat(groupIds[0]).isEqualTo(groupIds[1]);
     }
 
     private static void assertGroupByHashWork(Page page, List<Type> types, Class<?> clazz)
