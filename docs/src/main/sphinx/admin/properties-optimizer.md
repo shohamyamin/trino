@@ -76,6 +76,29 @@ Enabling this optimization can substantially speed up queries by reducing the
 amount of data that needs to be processed by the join. However, it may slow down
 some queries that have very selective joins.
 
+## `optimizer.merge-cross-joined-global-aggregations`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `true`
+- **Session property:** `merge_cross_joined_global_aggregations`
+
+Compute global aggregations over the same table that are cross joined with each
+other with a single scan of the table. Such aggregations are produced by
+uncorrelated scalar subqueries. For example, the following query reads `item`
+once instead of twice:
+
+```
+SELECT
+    (SELECT count(*) FROM item WHERE i_category = 'Books'),
+    (SELECT avg(i_current_price) FROM item WHERE i_category = 'Music');
+```
+
+Each aggregate function is evaluated only for the rows of its own subquery, and
+the table is read with the disjunction of the filters of the subqueries. Queries
+with a few selective subqueries over a large table benefit most. The rule
+applies only if all aggregations read the same table with the same table
+handle, apart from the selected columns.
+
 ## `optimizer.push-table-write-through-union`
 
 - **Type:** {ref}`prop-type-boolean`
