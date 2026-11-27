@@ -297,6 +297,24 @@ public final class DefaultPagesHash
         pagesHashStrategy.appendTo(blockIndex, blockPositionIndex.decodePosition(rowNumber, blockIndex), pageBuilder, outputChannelOffset);
     }
 
+    @Override
+    public void appendTo(long[] positions, int offset, int length, PageBuilder pageBuilder, int outputChannelOffset, int[] appendedRows)
+    {
+        int[] blockIndexes = new int[length];
+        int[] blockPositions = new int[length];
+        for (int i = 0; i < length; i++) {
+            int rowNumber = toIntExact(positions[offset + i]);
+            blockIndexes[i] = blockPositionIndex.decodeBlockIndex(rowNumber);
+            blockPositions[i] = blockPositionIndex.decodePosition(rowNumber, blockIndexes[i]);
+        }
+
+        int[] strategyAppendedRows = new int[length];
+        pagesHashStrategy.appendTo(blockIndexes, blockPositions, length, pageBuilder, outputChannelOffset, strategyAppendedRows);
+        for (int i = 0; i < length; i++) {
+            appendedRows[offset + i] = offset + strategyAppendedRows[i];
+        }
+    }
+
     private boolean positionEqualsCurrentRowIgnoreNulls(int leftPosition, byte rawHash, int rightPosition, Page rightPage)
     {
         if (positionToHashes[leftPosition] != rawHash) {
