@@ -16,7 +16,6 @@ package io.trino.operator.aggregation.state;
 import io.trino.array.LongBigArray;
 import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateFactory;
-import jakarta.annotation.Nullable;
 
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -43,95 +42,86 @@ public class LongDecimalWithOverflowAndLongStateFactory
             implements LongDecimalWithOverflowAndLongState
     {
         private static final int INSTANCE_SIZE = instanceSize(GroupedLongDecimalWithOverflowAndLongState.class);
-        private final LongBigArray longs = new LongBigArray();
+        // The fields of a group are kept next to each other, so that updating
+        // a group touches a single cache line. The stride is a power of two,
+        // so a group never spans two segments of the big array.
+        private static final int STRIDE = 4;
+        // the high and the low half of the decimal
+        private static final int DECIMAL = 0;
+        private static final int LONG = 2;
+        private static final int OVERFLOW = 3;
+
         /**
-         * Stores 128-bit decimals as pairs of longs
+         * Stores, for each group, the 128-bit decimal as a pair of longs,
+         * followed by the long value and the overflow.
          */
-        private final LongBigArray unscaledDecimals = new LongBigArray();
-        @Nullable
-        private LongBigArray overflows; // lazily initialized on the first overflow
+        private final LongBigArray values = new LongBigArray();
 
         @Override
         public void ensureCapacity(int size)
         {
-            longs.ensureCapacity(size);
-            unscaledDecimals.ensureCapacity(size * 2L);
-            if (overflows != null) {
-                overflows.ensureCapacity(size);
-            }
+            values.ensureCapacity(size * (long) STRIDE);
+        }
+
+        private long index(int field)
+        {
+            return (long) getGroupId() * STRIDE + field;
         }
 
         @Override
         public long getLong()
         {
-            return longs.get(getGroupId());
+            return values.get(index(LONG));
         }
 
         @Override
         public void setLong(long value)
         {
-            longs.set(getGroupId(), value);
+            values.set(index(LONG), value);
         }
 
         @Override
         public void addLong(long value)
         {
-            longs.add(getGroupId(), value);
+            values.add(index(LONG), value);
         }
 
         @Override
         public long[] getDecimalArray()
         {
-            return unscaledDecimals.getSegment(getGroupId() * 2L);
+            return values.getSegment(index(DECIMAL));
         }
 
         @Override
         public int getDecimalArrayOffset()
         {
-            return unscaledDecimals.getOffset(getGroupId() * 2L);
+            return values.getOffset(index(DECIMAL));
         }
 
         @Override
         public long getOverflow()
         {
-            if (overflows == null) {
-                return 0;
-            }
-            return overflows.get(getGroupId());
+            return values.get(index(OVERFLOW));
         }
 
         @Override
         public void setOverflow(long overflow)
         {
-            // setOverflow(0) must overwrite any existing overflow value
-            if (overflow == 0 && overflows == null) {
-                return;
-            }
-            long groupId = getGroupId();
-            if (overflows == null) {
-                overflows = new LongBigArray();
-                overflows.ensureCapacity(longs.getCapacity());
-            }
-            overflows.set(groupId, overflow);
+            values.set(index(OVERFLOW), overflow);
         }
 
         @Override
         public void addOverflow(long overflow)
         {
             if (overflow != 0) {
-                long groupId = getGroupId();
-                if (overflows == null) {
-                    overflows = new LongBigArray();
-                    overflows.ensureCapacity(longs.getCapacity());
-                }
-                overflows.add(groupId, overflow);
+                values.add(index(OVERFLOW), overflow);
             }
         }
 
         @Override
         public long getEstimatedSize()
         {
-            return INSTANCE_SIZE + longs.sizeOf() + unscaledDecimals.sizeOf() + (overflows == null ? 0 : overflows.sizeOf());
+            return INSTANCE_SIZE + values.sizeOf();
         }
     }
 

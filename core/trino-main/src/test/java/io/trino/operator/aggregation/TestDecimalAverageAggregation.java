@@ -18,6 +18,7 @@ import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongState;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongStateFactory;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.Int128ArrayBlock;
+import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
@@ -162,6 +163,55 @@ public class TestDecimalAverageAggregation
                 .divide(BigInteger.valueOf(4));
 
         assertAverageEquals(state, expectedAverage);
+    }
+
+    @Test
+    public void testGroupedState()
+    {
+        // enough groups to span several segments of the underlying big array
+        int groupCount = 3000;
+        LongDecimalWithOverflowAndLongState state = new LongDecimalWithOverflowAndLongStateFactory().createGroupedState();
+        GroupedAccumulatorState groupedState = (GroupedAccumulatorState) state;
+        groupedState.ensureCapacity(groupCount);
+
+        // every third group overflows, the others do not
+        for (int round = 0; round < 3; round++) {
+            for (int groupId = 0; groupId < groupCount; groupId++) {
+                groupedState.setGroupId(groupId);
+                addToState(state, groupId % 3 == 0 ? TWO.pow(126) : BigInteger.valueOf(groupId));
+            }
+        }
+
+        LongDecimalWithOverflowAndLongState otherState = new LongDecimalWithOverflowAndLongStateFactory().createSingleState();
+        addToState(otherState, TWO.pow(126));
+        for (int groupId = 0; groupId < groupCount; groupId += 2) {
+            groupedState.setGroupId(groupId);
+            DecimalAverageAggregation.combine(state, otherState);
+        }
+
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            groupedState.setGroupId(groupId);
+            BigInteger value = groupId % 3 == 0 ? TWO.pow(126) : BigInteger.valueOf(groupId);
+            BigInteger sum = value.multiply(BigInteger.valueOf(3));
+            long count = 3;
+            if (groupId % 2 == 0) {
+                sum = sum.add(TWO.pow(126));
+                count++;
+            }
+            // the sum is the 128-bit decimal plus the overflow times 2^128
+            BigInteger overflow = sum.add(TWO.pow(127)).shiftRight(128);
+            assertThat(state.getLong()).isEqualTo(count);
+            assertThat(state.getOverflow()).isEqualTo(overflow.longValueExact());
+            assertThat(getDecimal(state)).isEqualTo(Int128.valueOf(sum.subtract(overflow.shiftLeft(128))));
+            assertAverageEquals(state, new BigDecimal(sum).divide(BigDecimal.valueOf(count), 0, HALF_UP).toBigInteger());
+        }
+
+        // setOverflow(0) clears the overflow of a group
+        groupedState.setGroupId(0);
+        state.setOverflow(0);
+        assertThat(state.getOverflow()).isEqualTo(0);
+        groupedState.setGroupId(3);
+        assertThat(state.getOverflow()).isEqualTo(1);
     }
 
     @ParameterizedTest
