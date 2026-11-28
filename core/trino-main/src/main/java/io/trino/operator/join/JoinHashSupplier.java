@@ -135,7 +135,7 @@ public class JoinHashSupplier
         }
         result += getPageInstancesRetainedSizeInBytes(channels);
         result += switch (getPagesHashType(singleBigintJoinChannel)) {
-            case BIGINT -> BigintPagesHash.getEstimatedRetainedSizeInBytes(positionCount, hashArraySizeSupplier, addresses, channels, blocksSizeInBytes);
+            case BIGINT -> BigintPagesHash.getEstimatedRetainedSizeInBytes(positionCount, hashArraySizeSupplier, addresses, channels, blocksSizeInBytes, singleBigintJoinChannel.orElseThrow());
             case DEFAULT -> DefaultPagesHash.getEstimatedRetainedSizeInBytes(positionCount, hashArraySizeSupplier, addresses, channels, blocksSizeInBytes);
         };
         return result;
