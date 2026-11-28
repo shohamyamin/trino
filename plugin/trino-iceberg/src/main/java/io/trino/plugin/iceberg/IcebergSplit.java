@@ -30,6 +30,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.SIZE_OF_INT;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
@@ -52,7 +53,10 @@ public record IcebergSplit(
         @JsonProperty("affinityKey") Optional<String> affinityKey,
         @JsonProperty("dataSequenceNumber") OptionalLong dataSequenceNumber,
         @JsonProperty("fileFirstRowId") OptionalLong fileFirstRowId,
-        @JsonProperty("parquetFileDecryptionData") Optional<ParquetFileDecryptionData> parquetFileDecryptionData)
+        @JsonProperty("parquetFileDecryptionData") Optional<ParquetFileDecryptionData> parquetFileDecryptionData,
+        // the split reads part rowGroupPart of rowGroupPartCount equal parts of the rows of each of its row groups
+        @JsonProperty("rowGroupPart") int rowGroupPart,
+        @JsonProperty("rowGroupPartCount") int rowGroupPartCount)
         implements ConnectorSplit
 {
     private static final int INSTANCE_SIZE = instanceSize(IcebergSplit.class);
@@ -69,6 +73,7 @@ public record IcebergSplit(
         requireNonNull(dataSequenceNumber, "dataSequenceNumber is null");
         requireNonNull(fileFirstRowId, "fileFirstRowId is null");
         requireNonNull(parquetFileDecryptionData, "parquetFileDecryptionData is null");
+        checkArgument(0 <= rowGroupPart && rowGroupPart < rowGroupPartCount, "Invalid row group part %s of %s", rowGroupPart, rowGroupPartCount);
     }
 
     @Override
@@ -89,7 +94,7 @@ public record IcebergSplit(
         return INSTANCE_SIZE
                 + estimatedSizeOf(path)
                 + SIZE_OF_LONG * 4 // start, length, fileSize, fileRecordCount
-                + SIZE_OF_INT // specId
+                + SIZE_OF_INT * 3 // specId, rowGroupPart, rowGroupPartCount
                 + estimatedSizeOf(partitionValues, Block::getRetainedSizeInBytes)
                 + estimatedSizeOf(deletes, DeleteFile::retainedSizeInBytes)
                 + splitWeight.getRetainedSizeInBytes()
@@ -108,6 +113,10 @@ public record IcebergSplit(
                 .add("start", start)
                 .add("length", length)
                 .add("fileStatisticsDomain", fileStatisticsDomain);
+        if (rowGroupPartCount > 1) {
+            helper.add("rowGroupPart", rowGroupPart);
+            helper.add("rowGroupPartCount", rowGroupPartCount);
+        }
         if (!deletes.isEmpty()) {
             helper.add("deleteFiles", deletes.size());
             helper.add("deleteRecords", deletes.stream()

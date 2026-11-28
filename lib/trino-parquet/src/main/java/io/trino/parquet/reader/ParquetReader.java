@@ -1073,8 +1073,11 @@ public class ParquetReader
         }
         RowGroupInfo rowGroupInfo = rowGroups.get(currentRowGroup);
         currentBlockMetadata = rowGroupInfo.prunedBlockMetadata();
-        firstRowIndexInGroup = rowGroupInfo.fileRowOffset();
-        currentGroupRowCount = currentBlockMetadata.getRowCount();
+        firstRowIndexInGroup = rowGroupInfo.fileRowOffset() + rowGroupInfo.rowRangeStart();
+        currentGroupRowCount = rowGroupInfo.rowRangeEnd() - rowGroupInfo.rowRangeStart();
+        if (currentGroupRowCount == 0) {
+            return advanceToNextRowGroup();
+        }
         FilteredRowRanges currentGroupRowRanges = blockRowRanges[currentRowGroup];
         currentGroupSelectedRows = null;
         log.debug("advanceToNextRowGroup dataSource %s, currentRowGroup %d, rowRanges %s, currentBlockMetadata %s", dataSource.getId(), currentRowGroup, currentGroupRowRanges, currentBlockMetadata);
@@ -1091,6 +1094,11 @@ public class ParquetReader
         }
         nextRowInGroup = 0L;
         initializeColumnReaders();
+        if (rowGroupInfo.rowRangeStart() > 0) {
+            // the readers skip the rows before the range on their first read; whole pages are skipped without decompressing them
+            int skippedRows = toIntExact(rowGroupInfo.rowRangeStart());
+            columnReaders.values().forEach(reader -> reader.prepareNextRead(skippedRows));
+        }
         return true;
     }
 
@@ -1477,7 +1485,8 @@ public class ParquetReader
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
             RowGroupInfo rowGroupInfo = rowGroups.get(rowGroup);
             Optional<ColumnIndexStore> rowGroupColumnIndexStore = rowGroupInfo.columnIndexStore();
-            if (rowGroupColumnIndexStore.isEmpty()) {
+            // A part of a row group is read by skipping to its first row, without page index filtering
+            if (rowGroupColumnIndexStore.isEmpty() || rowGroupInfo.isPartial()) {
                 continue;
             }
             long rowGroupRowCount = rowGroupInfo.prunedBlockMetadata().getRowCount();

@@ -20,6 +20,7 @@ import io.trino.filesystem.cache.SplitAffinityProvider;
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorSplitSource;
 import io.trino.plugin.iceberg.functions.tablechanges.TableChangesFunctionHandle;
 import io.trino.plugin.iceberg.functions.tablechanges.TableChangesSplitSource;
+import io.trino.spi.NodeManager;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorExpressionEvaluator;
 import io.trino.spi.connector.ConnectorSession;
@@ -48,7 +49,9 @@ import java.util.concurrent.ExecutorService;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getMinimumAssignedSplitWeight;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.isSplitRowGroupsForParallelism;
 import static io.trino.spi.connector.FixedSplitSource.emptySplitSource;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 import static org.apache.iceberg.util.SnapshotUtil.schemaFor;
 
@@ -62,6 +65,7 @@ public class IcebergSplitManager
     private final ExecutorService icebergPlanningExecutor;
     private final SplitAffinityProvider splitAffinityProvider;
     private final ConnectorExpressionEvaluator evaluator;
+    private final NodeManager nodeManager;
 
     @Inject
     public IcebergSplitManager(
@@ -71,7 +75,8 @@ public class IcebergSplitManager
             @ForIcebergSplitSource ListeningExecutorService splitSourceExecutor,
             @ForIcebergSplitManager ExecutorService icebergPlanningExecutor,
             SplitAffinityProvider splitAffinityProvider,
-            ConnectorExpressionEvaluator evaluator)
+            ConnectorExpressionEvaluator evaluator,
+            NodeManager nodeManager)
     {
         this.transactionManager = requireNonNull(transactionManager, "transactionManager is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
@@ -80,6 +85,7 @@ public class IcebergSplitManager
         this.icebergPlanningExecutor = requireNonNull(icebergPlanningExecutor, "icebergPlanningExecutor is null");
         this.splitAffinityProvider = requireNonNull(splitAffinityProvider, "splitAffinityProvider is null");
         this.evaluator = requireNonNull(evaluator, "evaluator is null");
+        this.nodeManager = requireNonNull(nodeManager, "nodeManager is null");
     }
 
     @Override
@@ -115,6 +121,7 @@ public class IcebergSplitManager
                 typeManager,
                 table.isRecordScannedFiles(),
                 getMinimumAssignedSplitWeight(session),
+                isSplitRowGroupsForParallelism(session) ? getProcessorCount() : 1,
                 splitAffinityProvider,
                 metricsReporter,
                 splitSourceExecutor,
@@ -122,6 +129,12 @@ public class IcebergSplitManager
                 evaluator);
 
         return new ClassLoaderSafeConnectorSplitSource(splitSource, IcebergSplitManager.class.getClassLoader());
+    }
+
+    // Assumes the workers have as many processors as this node
+    private int getProcessorCount()
+    {
+        return max(1, nodeManager.getWorkerNodes().size()) * Runtime.getRuntime().availableProcessors();
     }
 
     private Scan<?, FileScanTask, CombinedScanTask> getScan(IcebergMetadata icebergMetadata, Table icebergTable, IcebergTableHandle table, MetricsReporter metricsReporter, ExecutorService executor)

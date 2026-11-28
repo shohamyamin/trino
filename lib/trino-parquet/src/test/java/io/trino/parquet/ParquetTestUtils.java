@@ -204,6 +204,24 @@ public class ParquetTestUtils
             Function<Exception, RuntimeException> exceptionTransform)
             throws IOException
     {
+        return createParquetReader(input, parquetMetadata, options, memoryContext, types, columnNames, predicate, forceSelectedPositionsPushdown, timeZone, exceptionTransform, false, rowGroups -> rowGroups);
+    }
+
+    public static ParquetReader createParquetReader(
+            ParquetDataSource input,
+            ParquetMetadata parquetMetadata,
+            ParquetReaderOptions options,
+            AggregatedMemoryContext memoryContext,
+            List<Type> types,
+            List<String> columnNames,
+            TupleDomain<String> predicate,
+            boolean forceSelectedPositionsPushdown,
+            DateTimeZone timeZone,
+            Function<Exception, RuntimeException> exceptionTransform,
+            boolean appendRowNumberColumn,
+            Function<List<RowGroupInfo>, List<RowGroupInfo>> rowGroupsMapper)
+            throws IOException
+    {
         FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
         MessageType fileSchema = fileMetaData.getSchema();
         MessageColumnIO messageColumnIO = getColumnIO(fileSchema, fileSchema);
@@ -234,8 +252,8 @@ public class ParquetTestUtils
         return new ParquetReader(
                 Optional.ofNullable(fileMetaData.getCreatedBy()),
                 columnFields.build(),
-                false,
-                rowGroups,
+                appendRowNumberColumn,
+                rowGroupsMapper.apply(rowGroups),
                 input,
                 timeZone,
                 memoryContext,

@@ -163,7 +163,9 @@ public class TestIcebergNodeLocalDynamicSplitPruning
                     Optional.empty(),
                     OptionalLong.empty(),
                     OptionalLong.empty(),
-                    Optional.empty());
+                    Optional.empty(),
+                    0,
+                    1);
 
             String tablePath = inputFile.location().fileName();
             TableHandle tableHandle = new TableHandle(
@@ -226,7 +228,9 @@ public class TestIcebergNodeLocalDynamicSplitPruning
                     Optional.empty(),
                     OptionalLong.empty(),
                     OptionalLong.empty(),
-                    Optional.empty());
+                    Optional.empty(),
+                    0,
+                    1);
 
             tableHandle = new TableHandle(
                     TEST_CATALOG_HANDLE,
@@ -339,7 +343,9 @@ public class TestIcebergNodeLocalDynamicSplitPruning
                     Optional.empty(),
                     OptionalLong.empty(),
                     OptionalLong.empty(),
-                    Optional.empty());
+                    Optional.empty(),
+                    0,
+                    1);
 
             String tablePath = inputFile.location().fileName();
             TableHandle tableHandle = new TableHandle(
@@ -491,7 +497,9 @@ public class TestIcebergNodeLocalDynamicSplitPruning
                     Optional.empty(),
                     OptionalLong.empty(),
                     OptionalLong.empty(),
-                    Optional.empty());
+                    Optional.empty(),
+                    0,
+                    1);
 
             String tablePath = inputFile.location().fileName();
             // Simulate the situation where `month` column is added at a later phase as partitioning column

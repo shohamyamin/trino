@@ -86,6 +86,7 @@ public class IcebergConfig
     private DataSize targetMaxFileSize = DataSize.of(1, GIGABYTE);
     private DataSize idleWriterMinFileSize = DataSize.of(16, MEGABYTE);
     private Optional<DataSize> maxSplitSize = Optional.empty();
+    private boolean splitRowGroupsForParallelism = true;
     // This is meant to protect users who are misusing schema locations (by
     // putting schemas in locations with extraneous files), so default to false
     // to avoid deleting those files if Trino is unable to check.
@@ -432,6 +433,19 @@ public class IcebergConfig
     public IcebergConfig setDeleteSchemaLocationsFallback(boolean deleteSchemaLocationsFallback)
     {
         this.deleteSchemaLocationsFallback = deleteSchemaLocationsFallback;
+        return this;
+    }
+
+    public boolean isSplitRowGroupsForParallelism()
+    {
+        return splitRowGroupsForParallelism;
+    }
+
+    @Config("iceberg.split-row-groups-for-parallelism")
+    @ConfigDescription("Divide the Parquet row groups of a scan into several splits when the scan has fewer row groups than the cluster has processors")
+    public IcebergConfig setSplitRowGroupsForParallelism(boolean splitRowGroupsForParallelism)
+    {
+        this.splitRowGroupsForParallelism = splitRowGroupsForParallelism;
         return this;
     }
 

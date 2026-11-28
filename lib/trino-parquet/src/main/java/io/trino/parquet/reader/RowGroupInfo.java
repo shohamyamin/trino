@@ -18,4 +18,54 @@ import org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
 
 import java.util.Optional;
 
-public record RowGroupInfo(PrunedBlockMetadata prunedBlockMetadata, long fileRowOffset, Optional<ColumnIndexStore> columnIndexStore) {}
+import static com.google.common.base.Preconditions.checkArgument;
+import static java.util.Objects.requireNonNull;
+
+/**
+ * A row group to read. {@code rowRangeStart} and {@code rowRangeEnd} (exclusive) select
+ * the rows of the row group to read, relative to its first row.
+ */
+public record RowGroupInfo(
+        PrunedBlockMetadata prunedBlockMetadata,
+        long fileRowOffset,
+        Optional<ColumnIndexStore> columnIndexStore,
+        long rowRangeStart,
+        long rowRangeEnd)
+{
+    public RowGroupInfo
+    {
+        requireNonNull(prunedBlockMetadata, "prunedBlockMetadata is null");
+        requireNonNull(columnIndexStore, "columnIndexStore is null");
+        checkArgument(0 <= rowRangeStart && rowRangeStart <= rowRangeEnd && rowRangeEnd <= prunedBlockMetadata.getRowCount(),
+                "Invalid row range [%s, %s) for a row group of %s rows",
+                rowRangeStart,
+                rowRangeEnd,
+                prunedBlockMetadata.getRowCount());
+    }
+
+    public RowGroupInfo(PrunedBlockMetadata prunedBlockMetadata, long fileRowOffset, Optional<ColumnIndexStore> columnIndexStore)
+    {
+        this(prunedBlockMetadata, fileRowOffset, columnIndexStore, 0, prunedBlockMetadata.getRowCount());
+    }
+
+    public boolean isPartial()
+    {
+        return rowRangeStart != 0 || rowRangeEnd != prunedBlockMetadata.getRowCount();
+    }
+
+    /**
+     * Returns the rows of the given part when the row group is divided into {@code partCount}
+     * contiguous parts of nearly equal row counts.
+     */
+    public RowGroupInfo withPart(int part, int partCount)
+    {
+        checkArgument(0 <= part && part < partCount, "Invalid part %s of %s", part, partCount);
+        long rowCount = prunedBlockMetadata.getRowCount();
+        return new RowGroupInfo(
+                prunedBlockMetadata,
+                fileRowOffset,
+                columnIndexStore,
+                rowCount * part / partCount,
+                rowCount * (part + 1) / partCount);
+    }
+}

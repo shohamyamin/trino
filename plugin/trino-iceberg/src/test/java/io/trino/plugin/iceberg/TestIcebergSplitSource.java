@@ -917,6 +917,7 @@ public class TestIcebergSplitSource
                 TESTING_TYPE_MANAGER,
                 false,
                 0,
+                1,
                 new NoopSplitAffinityProvider(),
                 metricsReporter,
                 newDirectExecutorService(),

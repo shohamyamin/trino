@@ -88,8 +88,10 @@ import org.apache.iceberg.types.Types.NestedField;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -140,6 +142,7 @@ import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static java.lang.Integer.parseInt;
+import static java.lang.Math.ceilDiv;
 import static java.lang.Math.clamp;
 import static java.lang.Math.max;
 import static java.util.Collections.emptyIterator;
@@ -163,6 +166,8 @@ public class IcebergSplitSource
     private static final long BUCKETS_EXPLORATION_LIMIT_FACTOR = 4;
     // Number of values that is always cheap enough to expand a range into
     private static final long BUCKETS_EXPLORATION_GUARANTEED_LIMIT = 1000;
+    // Smaller parts of a row group cost more in per-split overhead and repeated column chunk reads than they gain
+    private static final long MIN_ROWS_PER_ROW_GROUP_PART = 65536;
 
     private final IcebergFileSystemFactory fileSystemFactory;
     private final ConnectorSession session;
@@ -181,6 +186,7 @@ public class IcebergSplitSource
     @GuardedBy("closer")
     private ListenableFuture<List<ConnectorSplit>> currentBatchFuture;
     private final double minimumAssignedSplitWeight;
+    private final int minimumSplitCount;
     private final Set<Integer> projectedBaseColumns;
     private final TupleDomain<IcebergColumnHandle> dataColumnPredicate;
     private final PartitionFieldPredicate partitionFieldPredicate;
@@ -194,6 +200,11 @@ public class IcebergSplitSource
     private TupleDomain<IcebergColumnHandle> pushedDownDynamicFilterPredicate;
     @GuardedBy("this")
     private CloseableIterable<FileScanTask> fileScanIterable;
+    // Row group splits held back until the scan is known to produce at least minimumSplitCount of them, or null
+    @GuardedBy("this")
+    private List<FileScanTaskWithContext> heldTasks;
+    @GuardedBy("this")
+    private final Deque<IcebergSplit> pendingSplits = new ArrayDeque<>();
     @GuardedBy("this")
     private long targetSplitSize;
     @GuardedBy("this")
@@ -228,6 +239,7 @@ public class IcebergSplitSource
             TypeManager typeManager,
             boolean recordScannedFiles,
             double minimumAssignedSplitWeight,
+            int minimumSplitCount,
             SplitAffinityProvider splitAffinityProvider,
             InMemoryMetricsReporter metricsReporter,
             ListeningExecutorService executor,
@@ -248,6 +260,8 @@ public class IcebergSplitSource
         this.specsById = icebergTable.specs();
         this.currentSpecId = icebergTable.spec().specId();
         this.minimumAssignedSplitWeight = minimumAssignedSplitWeight;
+        checkArgument(minimumSplitCount > 0, "minimumSplitCount must be positive");
+        this.minimumSplitCount = minimumSplitCount;
         this.projectedBaseColumns = tableHandle.getProjectedColumns().stream()
                 .map(column -> column.getBaseColumnIdentity().getId())
                 .collect(toImmutableSet());
@@ -260,6 +274,10 @@ public class IcebergSplitSource
                 tableHandle.getLimit(),
                 tableHandle.getUnenforcedPredicate());
         this.limit = tableHandle.getLimit();
+        // Dividing row groups helps scans that have fewer row groups than processors
+        if (minimumSplitCount > 1 && limit.isEmpty() && !recordScannedFiles) {
+            this.heldTasks = new ArrayList<>();
+        }
         this.predicatedColumnIds = Stream.concat(
                         tableHandle.getUnenforcedPredicate().getDomains().orElse(ImmutableMap.of()).keySet().stream(),
                         dynamicFilterColumns.stream().map(IcebergColumnHandle.class::cast))
@@ -374,6 +392,7 @@ public class IcebergSplitSource
                 needsDynamicFilterPruning);
 
         List<ConnectorSplit> splits = new ArrayList<>(maxSize);
+        drainPendingSplits(splits, maxSize);
         while (splits.size() < maxSize && (fileTasksIterator.hasNext() || fileScanIterator.hasNext())) {
             if (!fileTasksIterator.hasNext()) {
                 if (limit.isPresent() && limit.orElseThrow() <= outputRowsLowerBound) {
@@ -390,12 +409,65 @@ public class IcebergSplitSource
                 // In theory, .split() could produce empty iterator, so let's evaluate the outer loop condition again.
                 continue;
             }
-            splits.add(toIcebergSplit(fileTasksIterator.next()));
+            FileScanTaskWithContext task = fileTasksIterator.next();
+            if (heldTasks != null) {
+                heldTasks.add(task);
+                if (heldTasks.size() >= minimumSplitCount) {
+                    // the scan has enough row groups to use all processors
+                    releaseHeldTasks(1);
+                    drainPendingSplits(splits, maxSize);
+                }
+                continue;
+            }
+            splits.add(toIcebergSplit(task, 0, 1));
         }
         if (!fileScanIterator.hasNext() && !fileTasksIterator.hasNext()) {
-            finish();
+            if (heldTasks != null && !heldTasks.isEmpty()) {
+                // the scan has fewer row groups than processors, divide each one
+                releaseHeldTasks(ceilDiv(minimumSplitCount, heldTasks.size()));
+            }
+            heldTasks = null;
+            drainPendingSplits(splits, maxSize);
+            if (pendingSplits.isEmpty()) {
+                finish();
+            }
         }
         return splits;
+    }
+
+    @GuardedBy("this")
+    private void releaseHeldTasks(int maxPartCount)
+    {
+        for (FileScanTaskWithContext task : heldTasks) {
+            int partCount = maxPartCount > 1 ? getRowGroupPartCount(task, maxPartCount) : 1;
+            for (int part = 0; part < partCount; part++) {
+                pendingSplits.add(toIcebergSplit(task, part, partCount));
+            }
+        }
+        heldTasks = null;
+    }
+
+    @GuardedBy("this")
+    private int getRowGroupPartCount(FileScanTaskWithContext taskWithContext, int maxPartCount)
+    {
+        FileScanTask task = taskWithContext.fileScanTask();
+        if (task.file().format() != PARQUET ||
+                !taskWithContext.deleteFiles().isEmpty() ||
+                task.file().fileSizeInBytes() <= 0 ||
+                noDataColumnsProjected(task)) {
+            return 1;
+        }
+        // rows of the split, assuming rows are spread evenly over the file
+        long estimatedRowCount = (long) ((double) task.file().recordCount() * task.length() / task.file().fileSizeInBytes());
+        return clamp(estimatedRowCount / MIN_ROWS_PER_ROW_GROUP_PART, 1, maxPartCount);
+    }
+
+    @GuardedBy("this")
+    private void drainPendingSplits(List<ConnectorSplit> splits, int maxSize)
+    {
+        while (splits.size() < maxSize && !pendingSplits.isEmpty()) {
+            splits.add(pendingSplits.removeFirst());
+        }
     }
 
     // Expands ranges on bucket source columns into values, up to each column's values limit
@@ -943,7 +1015,7 @@ public class IcebergSplitSource
     }
 
     @GuardedBy("this")
-    private IcebergSplit toIcebergSplit(FileScanTaskWithContext taskWithDomain)
+    private IcebergSplit toIcebergSplit(FileScanTaskWithContext taskWithDomain, int rowGroupPart, int rowGroupPartCount)
     {
         FileScanTask task = taskWithDomain.fileScanTask();
         PartitionSpec partitionSpec = getFileScanPartitionSpec(task, specsById);
@@ -959,12 +1031,14 @@ public class IcebergSplitSource
                 partitionSpec.specId(),
                 getPartitionBlockValues(task, partitionSpec, typeManager),
                 taskWithDomain.deleteFiles(),
-                SplitWeight.fromProportion(clamp(getSplitWeight(task), minimumAssignedSplitWeight, 1.0)),
+                SplitWeight.fromProportion(clamp(getSplitWeight(task) / rowGroupPartCount, minimumAssignedSplitWeight, 1.0)),
                 taskWithDomain.fileStatisticsDomain(),
                 affinityKey,
                 task.file().dataSequenceNumber() == null ? OptionalLong.empty() : OptionalLong.of(task.file().dataSequenceNumber()),
                 task.file().firstRowId() == null ? OptionalLong.empty() : OptionalLong.of(task.file().firstRowId()),
-                taskWithDomain.parquetFileDecryptionData());
+                taskWithDomain.parquetFileDecryptionData(),
+                rowGroupPart,
+                rowGroupPartCount);
     }
 
     private static List<Block> getPartitionBlockValues(FileScanTask task, PartitionSpec spec, TypeManager typeManager)

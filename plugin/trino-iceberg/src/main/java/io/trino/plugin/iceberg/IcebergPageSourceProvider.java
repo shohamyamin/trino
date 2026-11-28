@@ -365,7 +365,9 @@ public class IcebergPageSourceProvider
                 split.fileFirstRowId(),
                 tableHandle.getNameMappingJson().map(NameMappingParser::fromJson),
                 newAggregatedMemoryContext(memoryContext),
-                split.parquetFileDecryptionData());
+                split.parquetFileDecryptionData(),
+                split.rowGroupPart(),
+                split.rowGroupPartCount());
     }
 
     public ConnectorPageSource createPageSource(
@@ -391,6 +393,58 @@ public class IcebergPageSourceProvider
             AggregatedMemoryContext memoryContext,
             Optional<ParquetFileDecryptionData> parquetFileDecryptionData)
     {
+        return createPageSource(
+                session,
+                icebergColumns,
+                tableSchema,
+                partitionSpec,
+                partitionData,
+                deletes,
+                dynamicFilter,
+                unenforcedPredicate,
+                fileStatisticsDomain,
+                path,
+                start,
+                length,
+                fileSize,
+                fileRecordCount,
+                fileFormat,
+                tableCredentials,
+                dataSequenceNumber,
+                fileFirstRowId,
+                nameMapping,
+                memoryContext,
+                parquetFileDecryptionData,
+                0,
+                1);
+    }
+
+    private ConnectorPageSource createPageSource(
+            ConnectorSession session,
+            List<IcebergColumnHandle> icebergColumns,
+            Schema tableSchema,
+            PartitionSpec partitionSpec,
+            PartitionData partitionData,
+            List<DeleteFile> deletes,
+            DynamicFilter dynamicFilter,
+            TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            TupleDomain<IcebergColumnHandle> fileStatisticsDomain,
+            String path,
+            long start,
+            long length,
+            long fileSize,
+            long fileRecordCount,
+            IcebergFileFormat fileFormat,
+            IcebergTableCredentials tableCredentials,
+            OptionalLong dataSequenceNumber,
+            OptionalLong fileFirstRowId,
+            Optional<NameMapping> nameMapping,
+            AggregatedMemoryContext memoryContext,
+            Optional<ParquetFileDecryptionData> parquetFileDecryptionData,
+            int rowGroupPart,
+            int rowGroupPartCount)
+    {
+        checkArgument(rowGroupPartCount == 1 || fileFormat == IcebergFileFormat.PARQUET, "Only Parquet row groups can be split into parts");
         Map<Integer, Optional<String>> partitionKeys = getPartitionKeys(partitionData, partitionSpec);
         // Only the $partition column and the partition fields projected out of it read the partition field values
         Map<Integer, Object> partitionFieldValues = ImmutableMap.of();
@@ -414,6 +468,7 @@ public class IcebergPageSourceProvider
                 : fileSystem.newInputFile(Location.of(path));
         try {
             if (effectivePredicate.isAll() &&
+                    rowGroupPartCount == 1 &&
                     start == 0 && length == inputFile.length() &&
                     deletes.isEmpty() &&
                     icebergColumns.stream().allMatch(column -> column.isPartitionColumn() || column.isPartitionField() || partitionKeys.containsKey(column.getId()))) {
@@ -462,7 +517,9 @@ public class IcebergPageSourceProvider
                 dataSequenceNumber,
                 fileFirstRowId,
                 memoryContext.newAggregatedMemoryContext(),
-                parquetFileDecryptionProperties);
+                parquetFileDecryptionProperties,
+                rowGroupPart,
+                rowGroupPartCount);
 
         ConnectorPageSource pageSource = readerPageSourceWithRowPositions.pageSource();
 
@@ -651,7 +708,9 @@ public class IcebergPageSourceProvider
                 OptionalLong.empty(),
                 OptionalLong.empty(),
                 memoryContext,
-                createParquetFileDecryptionProperties(delete.parquetFileDecryptionData(), arePlaintextFilesAllowedForEncryptedTables(session)))
+                createParquetFileDecryptionProperties(delete.parquetFileDecryptionData(), arePlaintextFilesAllowedForEncryptedTables(session)),
+                0,
+                1)
                 .pageSource();
     }
 
@@ -674,7 +733,9 @@ public class IcebergPageSourceProvider
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
-            Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            int rowGroupPart,
+            int rowGroupPartCount)
     {
         return switch (fileFormat) {
             case ORC -> createOrcPageSource(
@@ -719,7 +780,9 @@ public class IcebergPageSourceProvider
                     dataSequenceNumber,
                     fileFirstRowId,
                     memoryContext,
-                    parquetFileDecryptionProperties);
+                    parquetFileDecryptionProperties,
+                    rowGroupPart,
+                    rowGroupPartCount);
             case AVRO -> createAvroPageSource(
                     inputFile,
                     start,
@@ -1180,7 +1243,9 @@ public class IcebergPageSourceProvider
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
-            Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            int rowGroupPart,
+            int rowGroupPartCount)
     {
         ParquetDataSource dataSource = null;
         try {
@@ -1340,6 +1405,12 @@ public class IcebergPageSourceProvider
                     UTC,
                     domainCompactionThreshold,
                     options);
+            if (rowGroupPartCount > 1) {
+                rowGroups = rowGroups.stream()
+                        .map(rowGroup -> rowGroup.withPart(rowGroupPart, rowGroupPartCount))
+                        .filter(rowGroup -> rowGroup.rowRangeEnd() > rowGroup.rowRangeStart())
+                        .collect(toImmutableList());
+            }
 
             ParquetDataSourceId dataSourceId = dataSource.getId();
             ParquetReader parquetReader = new ParquetReader(
@@ -1362,9 +1433,9 @@ public class IcebergPageSourceProvider
             OptionalLong startRowPosition = OptionalLong.empty();
             OptionalLong endRowPosition = OptionalLong.empty();
             if (!rowGroups.isEmpty()) {
-                startRowPosition = OptionalLong.of(rowGroups.getFirst().fileRowOffset());
+                startRowPosition = OptionalLong.of(rowGroups.getFirst().fileRowOffset() + rowGroups.getFirst().rowRangeStart());
                 RowGroupInfo lastRowGroup = rowGroups.getLast();
-                endRowPosition = OptionalLong.of(lastRowGroup.fileRowOffset() + lastRowGroup.prunedBlockMetadata().getRowCount());
+                endRowPosition = OptionalLong.of(lastRowGroup.fileRowOffset() + lastRowGroup.rowRangeEnd());
             }
 
             return new ReaderPageSourceWithRowPositions(
