@@ -20,6 +20,9 @@ import io.trino.operator.PagesHashStrategy;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.ValueBlock;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
@@ -35,13 +38,13 @@ import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.operator.SyntheticAddress.decodePosition;
 import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.join.PagesHash.getHashPosition;
-import static io.trino.spi.type.BigintType.BIGINT;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 /**
  * This implementation assumes:
- * -There is only one join channel and it is of type bigint
+ * -There is only one join channel, its values are stored in a {@link LongArrayBlock}
+ *  or an {@link IntArrayBlock} (e.g. bigint, integer or date), and they compare by value
  * -arrays used in the hash are always a power of 2.
  */
 public final class BigintPagesHash
@@ -111,7 +114,7 @@ public final class BigintPagesHash
             long address = addresses.getLong(addressIndex);
             int blockIndex = decodeSliceIndex(address);
             int blockPosition = decodePosition(address);
-            long value = BIGINT.getLong(joinChannelBlocks.get(blockIndex), blockPosition);
+            long value = getKey(joinChannelBlocks.get(blockIndex), blockPosition);
 
             int pos = getHashPosition(value, mask);
 
@@ -161,7 +164,7 @@ public final class BigintPagesHash
     @Override
     public int getAddressIndex(int position, Page hashChannelsPage)
     {
-        long value = BIGINT.getLong(hashChannelsPage.getBlock(0), position);
+        long value = getKey(hashChannelsPage.getBlock(0), position);
         int pos = getHashPosition(value, mask);
 
         while (keys[pos] != -1) {
@@ -261,10 +264,35 @@ public final class BigintPagesHash
 
     private void extractAndHashValues(int[] positions, Page hashChannelsPage, int positionCount, long[] incomingValues, int[] hashPositions)
     {
+        Block block = hashChannelsPage.getBlock(0);
+        if (block instanceof LongArrayBlock longArrayBlock) {
+            for (int i = 0; i < positionCount; i++) {
+                incomingValues[i] = longArrayBlock.getLong(positions[i]);
+            }
+        }
+        else if (block instanceof IntArrayBlock intArrayBlock) {
+            for (int i = 0; i < positionCount; i++) {
+                incomingValues[i] = intArrayBlock.getInt(positions[i]);
+            }
+        }
+        else {
+            for (int i = 0; i < positionCount; i++) {
+                incomingValues[i] = getKey(block, positions[i]);
+            }
+        }
         for (int i = 0; i < positionCount; i++) {
-            incomingValues[i] = BIGINT.getLong(hashChannelsPage.getBlock(0), positions[i]);
             hashPositions[i] = getHashPosition(incomingValues[i], mask);
         }
+    }
+
+    private static long getKey(Block block, int position)
+    {
+        ValueBlock valueBlock = block.getUnderlyingValueBlock();
+        int valuePosition = block.getUnderlyingValuePosition(position);
+        if (valueBlock instanceof IntArrayBlock intArrayBlock) {
+            return intArrayBlock.getInt(valuePosition);
+        }
+        return ((LongArrayBlock) valueBlock).getLong(valuePosition);
     }
 
     @Override

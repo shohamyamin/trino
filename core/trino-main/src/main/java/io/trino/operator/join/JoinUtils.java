@@ -39,6 +39,8 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
@@ -70,9 +72,18 @@ public final class JoinUtils
         return pagesBuilder.build();
     }
 
+    /**
+     * Returns the join channel if the join has a single key whose values are
+     * stored as a long or an int and compare by value, which is what
+     * {@link BigintPagesHash} supports.
+     */
     public static OptionalInt getSingleBigintJoinChannel(List<Integer> joinChannels, List<Type> types)
     {
-        if (joinChannels.size() == 1 && types.get(getOnlyElement(joinChannels)) == BIGINT) {
+        if (joinChannels.size() != 1) {
+            return OptionalInt.empty();
+        }
+        Type type = types.get(getOnlyElement(joinChannels));
+        if (type == BIGINT || type == INTEGER || type == DATE) {
             return OptionalInt.of(getOnlyElement(joinChannels));
         }
         return OptionalInt.empty();
