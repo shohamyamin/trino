@@ -76,6 +76,33 @@ Enabling this optimization can substantially speed up queries by reducing the
 amount of data that needs to be processed by the join. However, it may slow down
 some queries that have very selective joins.
 
+## `optimizer.push-left-join-through-inner-join`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `true`
+- **Session property:** `push_left_join_through_inner_join`
+
+When a left join is above an inner join, and the left join only refers to the
+probe side of the inner join, which is also joined on a left join key, the left
+join is pushed below the inner join. The dynamic filter of the inner join then
+also filters the inner side of the left join. This applies to correlated
+subqueries, which are rewritten to a left join with the subquery grouped by the
+correlation key, when the outer query joins a selective table on that key. For
+example:
+
+```
+SELECT sum(l.extendedprice)
+FROM lineitem l, part p
+WHERE p.partkey = l.partkey
+    AND p.brand = 'Brand#23'
+    AND l.quantity < (
+        SELECT 0.2 * avg(l2.quantity) FROM lineitem l2
+            WHERE l2.partkey = p.partkey);
+```
+
+The subquery is then only computed for the parts that match the filter. This
+optimization requires dynamic filtering.
+
 ## `optimizer.push-table-write-through-union`
 
 - **Type:** {ref}`prop-type-boolean`

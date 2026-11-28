@@ -77,6 +77,7 @@ public class OptimizerConfig
     private boolean mergeCrossJoinedGlobalAggregations = true;
     private boolean shareCommonFragments = true;
     private boolean pushAggregationThroughOuterJoin = true;
+    private boolean pushLeftJoinThroughInnerJoin = true;
     private boolean enableIntermediateAggregations;
     private boolean pushPartialAggregationThroughJoin = true;
     private boolean preAggregateCaseAggregationsEnabled = true;
@@ -441,6 +442,19 @@ public class OptimizerConfig
     public OptimizerConfig setPushAggregationThroughOuterJoin(boolean pushAggregationThroughOuterJoin)
     {
         this.pushAggregationThroughOuterJoin = pushAggregationThroughOuterJoin;
+        return this;
+    }
+
+    public boolean isPushLeftJoinThroughInnerJoin()
+    {
+        return pushLeftJoinThroughInnerJoin;
+    }
+
+    @Config("optimizer.push-left-join-through-inner-join")
+    @ConfigDescription("Push left joins below inner joins on their outer side so that dynamic filters reach the left join's inner side")
+    public OptimizerConfig setPushLeftJoinThroughInnerJoin(boolean pushLeftJoinThroughInnerJoin)
+    {
+        this.pushLeftJoinThroughInnerJoin = pushLeftJoinThroughInnerJoin;
         return this;
     }
 

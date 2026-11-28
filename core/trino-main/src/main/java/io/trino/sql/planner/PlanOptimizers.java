@@ -163,6 +163,7 @@ import io.trino.sql.planner.iterative.rule.PushFilterThroughBoolOrAggregation;
 import io.trino.sql.planner.iterative.rule.PushFilterThroughCountAggregation;
 import io.trino.sql.planner.iterative.rule.PushInequalityFilterExpressionBelowJoinRuleSet;
 import io.trino.sql.planner.iterative.rule.PushJoinIntoTableScan;
+import io.trino.sql.planner.iterative.rule.PushLeftJoinThroughInnerJoin;
 import io.trino.sql.planner.iterative.rule.PushLimitIntoTableScan;
 import io.trino.sql.planner.iterative.rule.PushLimitThroughMarkDistinct;
 import io.trino.sql.planner.iterative.rule.PushLimitThroughOffset;
@@ -841,7 +842,16 @@ public class PlanOptimizers
                         costCalculator,
                         ImmutableSet.of(new ReorderJoins(plannerContext, costComparator))),
                 // ReorderJoins may produce filters above joins that could (and should be) pushed back down
-                new StatsRecordingPlanOptimizer(optimizerStats, new PredicatePushDown(plannerContext, true, false)));
+                new StatsRecordingPlanOptimizer(optimizerStats, new PredicatePushDown(plannerContext, true, false)),
+                // Must run after ReorderJoins, so that it does not change the chosen order of inner joins,
+                // and before DetermineJoinDistributionType and dynamic filter pushdown
+                new IterativeOptimizer(
+                        "PushLeftJoinThroughInnerJoin",
+                        plannerContext,
+                        ruleStats,
+                        statsCalculator,
+                        costCalculator,
+                        ImmutableSet.of(new PushLeftJoinThroughInnerJoin())));
 
         builder.add(new IterativeOptimizer(
                 "Phase6",

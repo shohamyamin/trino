@@ -33,6 +33,7 @@ import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.ValuesNode;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
@@ -705,15 +706,55 @@ public class TestDynamicFilter
                                                         .equiCriteria("ORDERS_CK16", "ORDERS_CK27")
                                                         .left(
                                                                 join(LEFT, leftJoinBuilder -> leftJoinBuilder
-                                                                        .equiCriteria("ORDERS_CK6", "ORDERS_CK16")
-                                                                        .left(tableScan("orders", ImmutableMap.of("ORDERS_CK6", "clerk")))
-                                                                        .right(
-                                                                                exchange(
-                                                                                        tableScan("orders", ImmutableMap.of("ORDERS_CK16", "clerk"))))))
-                                                        .right(
-                                                                anyTree(
-                                                                        tableScan("orders", ImmutableMap.of("ORDERS_CK27", "clerk"))))))))));
+                                                                .equiCriteria("ORDERS_CK6", "ORDERS_CK16")
+                                                                .left(tableScan("orders", ImmutableMap.of("ORDERS_CK6", "clerk")))
+                                                                .right(
+                                                                        exchange(
+                                                                                tableScan("orders", ImmutableMap.of("ORDERS_CK16", "clerk"))))))
+                                                .right(
+                                                        anyTree(
+                                                                tableScan("orders", ImmutableMap.of("ORDERS_CK27", "clerk"))))))))));
     }
+
+    @Test
+    public void testDynamicFilterReachesDecorrelatedSubquery()
+    {
+        // The left join of the decorrelated subquery is pushed below the join with part,
+        // so the dynamic filter of that join reaches the scan of the subquery
+        assertPlan(
+                """
+                SELECT sum(l.extendedprice)
+                FROM lineitem l, part p
+                WHERE p.partkey = l.partkey
+                    AND p.size = 15
+                    AND l.quantity < (SELECT 0.2e0 * avg(l2.quantity) FROM lineitem l2 WHERE l2.partkey = p.partkey)
+                """,
+                anyTree(
+                        join(INNER, crossJoin -> crossJoin
+                                .left(
+                                        join(INNER, builder -> builder
+                                                .equiCriteria("L_PARTKEY", "P_PARTKEY")
+                                                .addDynamicFilter("DF", "P_PARTKEY")
+                                                .left(
+                                                        join(LEFT, leftJoinBuilder -> leftJoinBuilder
+                                                                .equiCriteria("L_PARTKEY", "L2_PARTKEY")
+                                                                .left(
+                                                                        filter(
+                                                                                TRUE,
+                                                                                dynamicFilters -> dynamicFilters.addConsumer(consumer -> consumer.alias("DF").expression(BIGINT, "L_PARTKEY")),
+                                                                                tableScan("lineitem", ImmutableMap.of("L_PARTKEY", "partkey"))))
+                                                                .right(
+                                                                        anyTree(
+                                                                                filter(
+                                                                                        TRUE,
+                                                                                        dynamicFilters -> dynamicFilters.addConsumer(consumer -> consumer.alias("DF").expression(BIGINT, "L2_PARTKEY")),
+                                                                                        tableScan("lineitem", ImmutableMap.of("L2_PARTKEY", "partkey")))))))
+                                                .right(
+                                                        anyTree(
+                                                                tableScan("part", ImmutableMap.of("P_PARTKEY", "partkey"))))))
+                                .right(anyTree(node(ValuesNode.class))))));
+    }
+
 
     @Test
     public void testNonPushedDownJoinFilterRemoval()

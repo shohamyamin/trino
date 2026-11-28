@@ -116,6 +116,7 @@ public final class SystemSessionProperties
     public static final String EXCHANGE_COMPRESSION_CODEC = "exchange_compression_codec";
     public static final String ENABLE_INTERMEDIATE_AGGREGATIONS = "enable_intermediate_aggregations";
     public static final String PUSH_AGGREGATION_THROUGH_OUTER_JOIN = "push_aggregation_through_outer_join";
+    public static final String PUSH_LEFT_JOIN_THROUGH_INNER_JOIN = "push_left_join_through_inner_join";
     public static final String PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN = "push_partial_aggregation_through_join";
     public static final String ALLOW_UNSAFE_PUSHDOWN = "allow_unsafe_pushdown";
     public static final String PRE_AGGREGATE_CASE_AGGREGATIONS_ENABLED = "pre_aggregate_case_aggregations_enabled";
@@ -551,6 +552,11 @@ public final class SystemSessionProperties
                         PUSH_AGGREGATION_THROUGH_OUTER_JOIN,
                         "Allow pushing aggregations below joins",
                         optimizerConfig.isPushAggregationThroughOuterJoin(),
+                        false),
+                booleanProperty(
+                        PUSH_LEFT_JOIN_THROUGH_INNER_JOIN,
+                        "Push left joins below inner joins on their outer side so that dynamic filters reach the left join's inner side",
+                        optimizerConfig.isPushLeftJoinThroughInnerJoin(),
                         false),
                 booleanProperty(
                         PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN,
@@ -1476,6 +1482,11 @@ public final class SystemSessionProperties
     public static boolean isPushAggregationThroughOuterJoin(Session session)
     {
         return session.getSystemProperty(PUSH_AGGREGATION_THROUGH_OUTER_JOIN, Boolean.class);
+    }
+
+    public static boolean isPushLeftJoinThroughInnerJoin(Session session)
+    {
+        return session.getSystemProperty(PUSH_LEFT_JOIN_THROUGH_INNER_JOIN, Boolean.class);
     }
 
     public static boolean isPushPartialAggregationThroughJoin(Session session)
