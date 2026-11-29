@@ -177,6 +177,7 @@ import static io.airlift.http.server.ServerFeature.VIRTUAL_THREADS;
 import static io.airlift.jaxrs.JaxrsBinder.jaxrsBinder;
 import static io.airlift.json.JsonBinder.jsonBinder;
 import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.operator.RetryPolicy.TASK;
 import static io.trino.server.InternalCommunicationHttpClientModule.internalHttpClientModule;
@@ -346,6 +347,10 @@ public class ServerMainModule
                     if (internalCommunicationConfig.isHttp2Enabled()) {
                         // HTTP/2 requires fewer connections thanks to multiplexing
                         config.setMaxConnectionsPerServer(64);
+                        // Exchange responses are megabytes of pages: let the server send them in
+                        // large frames and read them with fewer socket reads (defaults: 16 kB, 8 kB)
+                        config.setHttp2MaxFrameSize(DataSize.of(256, KILOBYTE));
+                        config.setHttp2InputBufferSize(DataSize.of(64, KILOBYTE));
                     }
                     else {
                         config.setMaxConnectionsPerServer(250);
