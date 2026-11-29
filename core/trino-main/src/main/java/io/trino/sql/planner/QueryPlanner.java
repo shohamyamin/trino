@@ -59,13 +59,17 @@ import io.trino.sql.planner.RelationPlanner.PatternRecognitionComponents;
 import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
+import io.trino.sql.planner.plan.ApplyNode;
 import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.CorrelatedJoinNode;
 import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.FrameBoundType;
 import io.trino.sql.planner.plan.FrameExclusion;
 import io.trino.sql.planner.plan.GroupIdNode;
+import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.MergeProcessorNode;
@@ -74,12 +78,16 @@ import io.trino.sql.planner.plan.OffsetNode;
 import io.trino.sql.planner.plan.PatternRecognitionNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.sql.planner.plan.SampleNode;
+import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SimplePlanRewriter;
 import io.trino.sql.planner.plan.SortNode;
+import io.trino.sql.planner.plan.TableFunctionNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TableWriterNode.MergeParadigmAndTypes;
 import io.trino.sql.planner.plan.TableWriterNode.MergeTarget;
 import io.trino.sql.planner.plan.UnionNode;
+import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowFrameType;
 import io.trino.sql.planner.plan.WindowNode;
@@ -313,23 +321,43 @@ class QueryPlanner
         PlanNode recursionStep = coercedRecursionStep.getNode();
         List<Symbol> mappings = coercedRecursionStep.getFields();
 
-        // unroll recursion
         int maxRecursionDepth = getMaxRecursionDepth(session);
-        for (int i = 0; i < maxRecursionDepth; i++) {
-            recursionSteps.add(copy(recursionStep, mappings));
-            NodeAndMappings replacement = copy(recursionStep, mappings);
+        NodeAndMappings checkConvergenceStep;
+        if (isDistributiveOverUnionAll(recursionStep, replacementSpot.getNode())) {
+            // The recursion step distributes over UNION ALL: step(A UNION ALL B) = step(A) UNION ALL step(B).
+            // Expand the recursion as a chain, so that the plan grows linearly with the recursion depth:
+            // levels(0) = anchor, levels(i) = anchor UNION ALL step(levels(i - 1)), so that step(levels(i - 1))
+            // returns the levels 1 to i of the recursion.
+            NodeAndMappings levels = copy(anchorPlan.getRoot(), anchorPlan.getFieldMappings());
+            for (int i = 1; i < maxRecursionDepth; i++) {
+                levels = unionAll(copy(anchorPlan.getRoot(), anchorPlan.getFieldMappings()), applyStep(recursionStep, replacementSpot, mappings, levels));
+            }
+            recursionSteps.add(applyStep(recursionStep, replacementSpot, mappings, levels));
 
-            // if the recursion step plan has duplicate output symbols, add projection on top to make the symbols unique
-            // This is necessary to successfully unroll recursion: the relation on the next recursion step must follow
-            // the same layout while it might not have duplicate outputs where the plan for this step did
-            replacement = disambiguateOutputs(replacement, symbolAllocator, idAllocator);
-            recursionStep = replace(recursionStep, replacementSpot, replacement);
-            replacementSpot = replacement;
+            // the level following the last one, which is expected to be empty
+            checkConvergenceStep = copy(anchorPlan.getRoot(), anchorPlan.getFieldMappings());
+            for (int i = 0; i <= maxRecursionDepth; i++) {
+                checkConvergenceStep = applyStep(recursionStep, replacementSpot, mappings, checkConvergenceStep);
+            }
+        }
+        else {
+            // unroll recursion
+            for (int i = 0; i < maxRecursionDepth; i++) {
+                recursionSteps.add(copy(recursionStep, mappings));
+                NodeAndMappings replacement = copy(recursionStep, mappings);
+
+                // if the recursion step plan has duplicate output symbols, add projection on top to make the symbols unique
+                // This is necessary to successfully unroll recursion: the relation on the next recursion step must follow
+                // the same layout while it might not have duplicate outputs where the plan for this step did
+                replacement = disambiguateOutputs(replacement, symbolAllocator, idAllocator);
+                recursionStep = replace(recursionStep, replacementSpot, replacement);
+                replacementSpot = replacement;
+            }
+            checkConvergenceStep = copy(recursionStep, mappings);
         }
 
         // after the last recursion step, check if the recursion converged. the last step is expected to return empty result
         // 1. append window to count rows
-        NodeAndMappings checkConvergenceStep = copy(recursionStep, mappings);
         Symbol countSymbol = symbolAllocator.newSymbol("count", BIGINT);
         ResolvedFunction function = plannerContext.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of());
         WindowNode.Function countFunction = new WindowNode.Function(function, ImmutableList.of(), Optional.empty(), DEFAULT_FRAME, false, false);
@@ -387,6 +415,90 @@ class QueryPlanner
         }
 
         return new RelationPlan(result, anchorPlan.getScope(), unionOutputSymbols, outerContext);
+    }
+
+    // Apply the recursion step to the input: a copy of the step, with the input in place of the recursive reference
+    private NodeAndMappings applyStep(PlanNode recursionStep, NodeAndMappings recursiveReference, List<Symbol> stepFields, NodeAndMappings input)
+    {
+        // the input might have duplicate output symbols, while the step expects the layout of the recursive reference
+        NodeAndMappings replacement = disambiguateOutputs(input, symbolAllocator, idAllocator);
+        return copy(replace(recursionStep, recursiveReference, replacement), stepFields);
+    }
+
+    private NodeAndMappings unionAll(NodeAndMappings first, NodeAndMappings second)
+    {
+        ImmutableList.Builder<Symbol> outputs = ImmutableList.builder();
+        ImmutableListMultimap.Builder<Symbol, Symbol> mapping = ImmutableListMultimap.builder();
+        for (int i = 0; i < first.getFields().size(); i++) {
+            Symbol output = symbolAllocator.newSymbol(first.getFields().get(i));
+            outputs.add(output);
+            mapping.put(output, first.getFields().get(i));
+            mapping.put(output, second.getFields().get(i));
+        }
+        List<Symbol> outputSymbols = outputs.build();
+        return new NodeAndMappings(
+                new UnionNode(idAllocator.getNextId(), ImmutableList.of(first.getNode(), second.getNode()), mapping.build(), outputSymbols),
+                outputSymbols);
+    }
+
+    /**
+     * Whether step(A UNION ALL B) = step(A) UNION ALL step(B), where the input of the step replaces
+     * the recursive reference. This holds when every node on the path from the root of the step to the
+     * recursive reference processes its rows from that path one by one, deterministically.
+     */
+    private static boolean isDistributiveOverUnionAll(PlanNode node, PlanNode recursiveReference)
+    {
+        while (node != recursiveReference) {
+            List<PlanNode> sources = node.getSources();
+            int referenceSource = -1;
+            for (int i = 0; i < sources.size(); i++) {
+                if (PlanNodeSearcher.searchFrom(sources.get(i)).where(candidate -> candidate == recursiveReference).matches()) {
+                    if (referenceSource >= 0) {
+                        return false;
+                    }
+                    referenceSource = i;
+                }
+            }
+            if (referenceSource < 0 || !isDistributiveOverSource(node, referenceSource)) {
+                return false;
+            }
+            // the other inputs are evaluated once per application of the step, so they must not depend on how often that happens
+            for (int i = 0; i < sources.size(); i++) {
+                if (i != referenceSource && !isDeterministic(sources.get(i))) {
+                    return false;
+                }
+            }
+            node = sources.get(referenceSource);
+        }
+        return true;
+    }
+
+    private static boolean isDeterministic(PlanNode node)
+    {
+        // sampling and table functions are not deterministic, though their nodes have no expressions
+        return ExpressionExtractor.extractExpressions(node).stream().allMatch(DeterminismEvaluator::isDeterministic) &&
+                !PlanNodeSearcher.searchFrom(node).where(candidate -> candidate instanceof SampleNode || candidate instanceof TableFunctionNode).matches();
+    }
+
+    private static boolean isDistributiveOverSource(PlanNode node, int source)
+    {
+        return switch (node) {
+            case ProjectNode project -> project.getAssignments().expressions().stream().allMatch(DeterminismEvaluator::isDeterministic);
+            case FilterNode filter -> DeterminismEvaluator.isDeterministic(filter.getPredicate());
+            case JoinNode join -> join.getFilter().map(DeterminismEvaluator::isDeterministic).orElse(true) && switch (join.getType()) {
+                case INNER -> true;
+                case LEFT -> source == 0;
+                case RIGHT -> source == 1;
+                case FULL -> false;
+            };
+            case SemiJoinNode _ -> source == 0;
+            case CorrelatedJoinNode correlatedJoin -> source == 0 &&
+                    DeterminismEvaluator.isDeterministic(correlatedJoin.getFilter()) &&
+                    (correlatedJoin.getType() == JoinType.INNER || correlatedJoin.getType() == JoinType.LEFT);
+            case ApplyNode _ -> source == 0;
+            case UnnestNode unnest -> unnest.getJoinType() == JoinType.INNER || unnest.getJoinType() == JoinType.LEFT;
+            default -> false;
+        };
     }
 
     // Return a copy of the plan and remapped field mappings. In the copied plan:
