@@ -33,6 +33,9 @@ public final class DictionaryDecoder<T>
     private final long retainedSizeInBytes;
 
     private ValueDecoder<int[]> dictionaryIdsReader;
+    // Scratch space for the ids decoded by read(), reused across calls. Its size is
+    // bounded by the batch size, so it is not included in the retained size.
+    private int[] ids = new int[0];
     @Nullable
     private Block dictionaryBlock;
 
@@ -57,7 +60,9 @@ public final class DictionaryDecoder<T>
     @Override
     public void read(T values, int offset, int length)
     {
-        int[] ids = new int[length];
+        if (ids.length < length) {
+            ids = new int[length];
+        }
         dictionaryIdsReader.read(ids, 0, length);
         columnAdapter.decodeDictionaryIds(values, offset, length, ids, dictionary);
     }
