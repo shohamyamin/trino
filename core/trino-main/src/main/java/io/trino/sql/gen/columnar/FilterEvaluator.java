@@ -37,6 +37,7 @@ import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.columnar.AndFilterEvaluator.createAndExpressionEvaluator;
 import static io.trino.sql.gen.columnar.OrFilterEvaluator.createOrExpressionEvaluator;
@@ -58,6 +59,72 @@ public sealed interface FilterEvaluator
                 SelectNoneEvaluator
 {
     SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page);
+
+    /**
+     * Same as {@link #evaluate}, but the evaluator may apply the positions selected by an earlier term to the page
+     * (see {@link SourcePage#trySelectPositions}) so that the columns read by later terms are only loaded for those
+     * positions. In that case the page has fewer positions afterwards and the returned positions refer to the
+     * narrowed page. Must only be called by a caller that does not keep positions of the original page.
+     */
+    default SelectionResult evaluateAndNarrowPage(ConnectorSession session, SelectedPositions activePositions, SourcePage page)
+    {
+        return evaluate(session, activePositions, page);
+    }
+
+    /**
+     * Applies the active positions to the page if that avoids loading data that is not read yet.
+     *
+     * @return all positions of the narrowed page, or empty if the page was not changed
+     */
+    static Optional<SelectedPositions> narrowPage(SelectedPositions activePositions, SourcePage page)
+    {
+        int[] positions;
+        int offset;
+        if (activePositions.isList()) {
+            positions = activePositions.getPositions();
+            offset = activePositions.getOffset();
+        }
+        else {
+            positions = new int[activePositions.size()];
+            offset = 0;
+            for (int index = 0; index < positions.length; index++) {
+                positions[index] = activePositions.getOffset() + index;
+            }
+        }
+        if (page.trySelectPositions(positions, offset, activePositions.size())) {
+            return Optional.of(positionsRange(0, activePositions.size()));
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Evaluates the terms of a conjunction one after the other. A term that keeps at most half of the positions it
+     * was tried with, narrows the page before the next term runs. After a failed attempt the next one waits until
+     * the selection has halved again.
+     */
+    final class PageNarrowing
+    {
+        private int threshold;
+
+        public PageNarrowing(int pagePositions)
+        {
+            this.threshold = pagePositions / 2;
+        }
+
+        public SelectedPositions beforeNextTerm(SelectedPositions activePositions, SourcePage page)
+        {
+            if (activePositions.isEmpty() || activePositions.size() > threshold) {
+                return activePositions;
+            }
+            Optional<SelectedPositions> narrowed = narrowPage(activePositions, page);
+            if (narrowed.isPresent()) {
+                threshold = narrowed.get().size() / 2;
+                return narrowed.get();
+            }
+            threshold = activePositions.size() / 2;
+            return activePositions;
+        }
+    }
 
     record SelectionResult(SelectedPositions selectedPositions, long filterTimeNanos) {}
 

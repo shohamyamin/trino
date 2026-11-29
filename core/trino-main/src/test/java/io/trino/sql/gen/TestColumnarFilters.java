@@ -68,6 +68,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -485,6 +487,75 @@ public class TestColumnarFilters
 
         // col_b (channel 1) should not have been loaded because the first conjunct returned no positions
         assertThat(testingPage.wasLoaded(1)).isFalse();
+    }
+
+    @Test
+    public void testAndNarrowsPageBetweenTerms()
+    {
+        // AND(col_a < 10, col_b < 5): col_a keeps 10 of 100 positions, so col_b is only read for those 10
+        String colA = "$col_0";
+        String colB = "$col_1";
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(BIGINT, colA), 0,
+                new Symbol(BIGINT, colB), 1);
+        Expression andFilter = new Logical(Logical.Operator.AND, ImmutableList.of(
+                comparison(LESS_THAN, new Reference(BIGINT, colA), new Constant(BIGINT, 10L)),
+                comparison(LESS_THAN, new Reference(BIGINT, colB), new Constant(BIGINT, 5L))));
+
+        List<Integer> positionsWhenLoaded = new ArrayList<>();
+        TestingSourcePage narrowingPage = new TestingSourcePage(100, createLongSequenceBlock(0, 100), createLongSequenceBlock(0, 100))
+        {
+            @Override
+            public boolean trySelectPositions(int[] positions, int offset, int size)
+            {
+                selectPositions(Arrays.copyOfRange(positions, offset, offset + size), 0, size);
+                return true;
+            }
+
+            @Override
+            public Block getBlock(int channel)
+            {
+                if (channel == 1) {
+                    positionsWhenLoaded.add(getPositionCount());
+                }
+                return super.getBlock(channel);
+            }
+        };
+        FilterEvaluator filterEvaluator = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, andFilter, layout, COMPILER, true, false).orElseThrow().get();
+        SelectedPositions selected = filterEvaluator.evaluateAndNarrowPage(FULL_CONNECTOR_SESSION, SelectedPositions.positionsRange(0, 100), narrowingPage).selectedPositions();
+
+        assertThat(positionsWhenLoaded).containsExactly(10);
+        assertThat(narrowingPage.getPositionCount()).isEqualTo(10);
+        // positions refer to the narrowed page
+        assertThat(selected.isList()).isTrue();
+        assertThat(Arrays.copyOfRange(selected.getPositions(), selected.getOffset(), selected.getOffset() + selected.size())).containsExactly(0, 1, 2, 3, 4);
+
+        // without narrowing the page is left alone and positions refer to the original page
+        TestingSourcePage page = new TestingSourcePage(100, createLongSequenceBlock(0, 100), createLongSequenceBlock(0, 100));
+        selected = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, andFilter, layout, COMPILER, true, false).orElseThrow().get()
+                .evaluate(FULL_CONNECTOR_SESSION, SelectedPositions.positionsRange(0, 100), page).selectedPositions();
+        assertThat(page.getPositionCount()).isEqualTo(100);
+        assertThat(selected.size()).isEqualTo(5);
+    }
+
+    @Test
+    public void testAndDoesNotNarrowPageWhenSourceDeclines()
+    {
+        String colA = "$col_0";
+        String colB = "$col_1";
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(BIGINT, colA), 0,
+                new Symbol(BIGINT, colB), 1);
+        Expression andFilter = new Logical(Logical.Operator.AND, ImmutableList.of(
+                comparison(LESS_THAN, new Reference(BIGINT, colA), new Constant(BIGINT, 10L)),
+                comparison(LESS_THAN, new Reference(BIGINT, colB), new Constant(BIGINT, 5L))));
+
+        // the default trySelectPositions declines
+        TestingSourcePage page = new TestingSourcePage(100, createLongSequenceBlock(0, 100), createLongSequenceBlock(0, 100));
+        SelectedPositions selected = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, andFilter, layout, COMPILER, true, false).orElseThrow().get()
+                .evaluateAndNarrowPage(FULL_CONNECTOR_SESSION, SelectedPositions.positionsRange(0, 100), page).selectedPositions();
+        assertThat(page.getPositionCount()).isEqualTo(100);
+        assertThat(selected.size()).isEqualTo(5);
     }
 
     @Test

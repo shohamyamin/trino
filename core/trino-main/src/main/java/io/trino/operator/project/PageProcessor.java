@@ -121,13 +121,15 @@ public class PageProcessor
         }
         SelectedPositions selectedPositions = positionsRange(0, page.getPositionCount());
         if (dynamicFilterSupplier.isPresent()) {
-            FilterEvaluator.SelectionResult dynamicFilterResult = dynamicFilterEvaluator.evaluate(session, selectedPositions, page);
+            FilterEvaluator.SelectionResult dynamicFilterResult = dynamicFilterEvaluator.evaluateAndNarrowPage(session, selectedPositions, page);
             selectedPositions = dynamicFilterResult.selectedPositions();
             metrics.recordDynamicFilterMetrics(dynamicFilterResult.filterTimeNanos(), selectedPositions.size());
         }
 
         if (filterEvaluator.isPresent()) {
-            FilterEvaluator.SelectionResult filterResult = filterEvaluator.get().evaluate(session, selectedPositions, page);
+            // the filter columns are only decoded for the positions that survived the dynamic filter
+            selectedPositions = new FilterEvaluator.PageNarrowing(page.getPositionCount()).beforeNextTerm(selectedPositions, page);
+            FilterEvaluator.SelectionResult filterResult = filterEvaluator.get().evaluateAndNarrowPage(session, selectedPositions, page);
             selectedPositions = filterResult.selectedPositions();
             metrics.recordFilterTime(filterResult.filterTimeNanos());
         }

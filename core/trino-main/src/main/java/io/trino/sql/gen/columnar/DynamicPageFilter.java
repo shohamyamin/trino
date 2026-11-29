@@ -184,6 +184,17 @@ public final class DynamicPageFilter
         @Override
         public SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page)
         {
+            return evaluate(session, activePositions, page, null);
+        }
+
+        @Override
+        public SelectionResult evaluateAndNarrowPage(ConnectorSession session, SelectedPositions activePositions, SourcePage page)
+        {
+            return evaluate(session, activePositions, page, new PageNarrowing(page.getPositionCount()));
+        }
+
+        private SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page, PageNarrowing narrowing)
+        {
             long filterTimeNanos = 0;
             for (int filterIndex = 0; filterIndex < subFilterEvaluators.length; filterIndex++) {
                 if (!profiler.isFilterEffective(filterIndex)) {
@@ -191,6 +202,9 @@ public final class DynamicPageFilter
                 }
                 if (activePositions.isEmpty()) {
                     break;
+                }
+                if (narrowing != null) {
+                    activePositions = narrowing.beforeNextTerm(activePositions, page);
                 }
                 FilterEvaluator evaluator = subFilterEvaluators[filterIndex];
                 SelectionResult result = evaluator.evaluate(session, activePositions, page);

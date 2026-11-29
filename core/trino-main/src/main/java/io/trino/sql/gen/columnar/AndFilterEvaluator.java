@@ -73,11 +73,25 @@ public final class AndFilterEvaluator
     @Override
     public SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page)
     {
+        return evaluate(session, activePositions, page, null);
+    }
+
+    @Override
+    public SelectionResult evaluateAndNarrowPage(ConnectorSession session, SelectedPositions activePositions, SourcePage page)
+    {
+        return evaluate(session, activePositions, page, new PageNarrowing(page.getPositionCount()));
+    }
+
+    private SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page, PageNarrowing narrowing)
+    {
         int inputPositions = activePositions.size();
         long filterTimeNanos = 0;
         for (int filterIndex : profiler.getFilterOrder()) {
             if (activePositions.isEmpty()) {
                 break;
+            }
+            if (narrowing != null) {
+                activePositions = narrowing.beforeNextTerm(activePositions, page);
             }
             FilterEvaluator evaluator = subFilterEvaluators[filterIndex];
             SelectionResult result = evaluator.evaluate(session, activePositions, page);
