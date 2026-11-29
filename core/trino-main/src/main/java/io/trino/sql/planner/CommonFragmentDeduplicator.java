@@ -14,9 +14,13 @@
 package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.units.DataSize;
+import io.trino.Session;
 import io.trino.cost.PlanNodeStatsEstimate;
+import io.trino.metadata.Metadata;
+import io.trino.metadata.TableHandle;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.ir.Expression;
@@ -52,6 +56,7 @@ import io.trino.sql.planner.plan.WindowNode;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -65,13 +70,16 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.trino.sql.DynamicFilters.extractDynamicFilters;
+import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
+import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
+import static io.trino.sql.planner.plan.JoinType.INNER;
 import static java.lang.Double.NaN;
 import static java.lang.Double.isNaN;
 import static java.util.Objects.requireNonNull;
@@ -100,38 +108,73 @@ public final class CommonFragmentDeduplicator
     private final Map<PlanFragmentId, List<PlanFragmentId>> consumers = new HashMap<>();
     // kept fragment -> dynamic filters produced outside of it that every copy consumes in the same place
     private final Map<PlanFragmentId, Set<DynamicFilterId>> commonDynamicFilters = new HashMap<>();
+    // remote source -> filters that restore the rows of its copy from a kept copy that was widened to read the rows of similar copies
+    private final Map<PlanNodeId, List<Expression>> residualFilters = new HashMap<>();
+    private int residualFilterCount;
 
     // a shared output may be buffered until its slowest consumer reads it, e.g. when the consumers are the build and probe side of one join
     private final double maxOutputSizeInBytes;
+    // present when copies that differ by filters on scans may be widened to one shared copy
+    private final Optional<Session> session;
+    private final Optional<Metadata> metadata;
 
-    private CommonFragmentDeduplicator(DataSize maxOutputSize)
+    private CommonFragmentDeduplicator(DataSize maxOutputSize, Optional<Session> session, Optional<Metadata> metadata)
     {
         this.maxOutputSizeInBytes = maxOutputSize.toBytes();
+        this.session = requireNonNull(session, "session is null");
+        this.metadata = requireNonNull(metadata, "metadata is null");
     }
 
     public static SubPlan deduplicate(SubPlan root, DataSize maxOutputSize)
     {
-        return new CommonFragmentDeduplicator(maxOutputSize).process(root);
+        return new CommonFragmentDeduplicator(maxOutputSize, Optional.empty(), Optional.empty()).process(root);
+    }
+
+    /**
+     * Also shares copies that differ only by filters on table scans (and table handles that differ only by
+     * pushed down, unenforced predicates), when the filtered columns reach the output of the copy unchanged
+     * through inner joins, aggregations grouping by them and identity projections. The kept copy reads the
+     * rows of all copies, and each consumer filters the rows of its own copy.
+     */
+    public static SubPlan deduplicate(SubPlan root, DataSize maxOutputSize, Session session, Metadata metadata)
+    {
+        return new CommonFragmentDeduplicator(maxOutputSize, Optional.of(session), Optional.of(metadata)).process(root);
     }
 
     private SubPlan process(SubPlan root)
     {
         index(root, Optional.empty());
 
-        List<SubPlan> candidates = new ArrayList<>();
+        // Visit larger subtrees first, in breadth-first order otherwise. A fragment is visited before its
+        // descendants, and copies of a subtree are compared before any of their descendants is shared.
+        List<SubPlan> order = new ArrayList<>();
         Queue<SubPlan> queue = new ArrayDeque<>();
         queue.add(root);
         while (!queue.isEmpty()) {
-            SubPlan current = queue.remove();
-            PlanFragmentId currentId = current.getFragment().getId();
+            SubPlan subPlan = queue.remove();
+            order.add(subPlan);
+            queue.addAll(subPlan.getChildren());
+        }
+        order.sort(Comparator.comparingInt((SubPlan subPlan) -> subPlan.getAllFragments().size()).reversed());
+
+        List<PlanFragmentId> candidates = new ArrayList<>();
+        Set<PlanFragmentId> removed = new HashSet<>();
+        for (SubPlan visited : order) {
+            PlanFragmentId currentId = visited.getFragment().getId();
+            if (removed.contains(currentId)) {
+                continue;
+            }
+            // fragments may have been widened since they were indexed
+            SubPlan current = subPlans.get(currentId);
             boolean eligible = isEligible(current);
             Optional<SubPlan> equivalent = Optional.empty();
             if (eligible) {
-                for (SubPlan candidate : candidates) {
+                for (PlanFragmentId candidateId : candidates) {
+                    SubPlan candidate = subPlans.get(candidateId);
                     if (!isCompatible(current, candidate)) {
                         continue;
                     }
-                    Matcher matcher = new Matcher(candidate, current);
+                    Matcher matcher = new Matcher(candidate, current, false);
                     if (matcher.matches()) {
                         equivalent = Optional.of(candidate);
                         commonDynamicFilters.merge(
@@ -141,18 +184,35 @@ public final class CommonFragmentDeduplicator
                         break;
                     }
                 }
+                if (equivalent.isEmpty() && metadata.isPresent()) {
+                    for (PlanFragmentId candidateId : candidates) {
+                        SubPlan candidate = subPlans.get(candidateId);
+                        if (!isCompatible(current, candidate)) {
+                            continue;
+                        }
+                        Matcher matcher = new Matcher(candidate, current, true);
+                        if (matcher.matches() && widen(candidate, current, matcher)) {
+                            equivalent = Optional.of(candidate);
+                            commonDynamicFilters.merge(
+                                    candidate.getFragment().getId(),
+                                    matcher.getCommonExternalDynamicFilters(),
+                                    (existing, added) -> existing.stream().filter(added::contains).collect(toImmutableSet()));
+                            break;
+                        }
+                    }
+                }
             }
             if (equivalent.isPresent()) {
                 PlanFragmentId keptId = equivalent.get().getFragment().getId();
                 replacements.put(currentId, keptId);
                 consumers.get(keptId).add(parents.get(currentId));
+                current.getAllFragments().forEach(fragment -> removed.add(fragment.getId()));
                 continue;
             }
             if (eligible) {
-                candidates.add(current);
+                candidates.add(currentId);
                 consumers.computeIfAbsent(currentId, _ -> new ArrayList<>()).add(parents.get(currentId));
             }
-            queue.addAll(current.getChildren());
         }
 
         if (replacements.isEmpty()) {
@@ -223,6 +283,233 @@ public final class CommonFragmentDeduplicator
             }
         }
         return result.build();
+    }
+
+    /**
+     * Widens the kept copy {@code kept} so that it also reads the rows of the similar copy {@code copy}, and
+     * registers the filters that restore each copy's rows at their consumers. Returns false, and changes
+     * nothing, if that is not possible.
+     */
+    private boolean widen(SubPlan kept, SubPlan copy, Matcher matcher)
+    {
+        if (matcher.filterDifferences.isEmpty() && matcher.scanDifferences.isEmpty()) {
+            return false;
+        }
+        PlanFragmentId keptId = kept.getFragment().getId();
+        PlanFragmentId copyId = copy.getFragment().getId();
+        // fragments below the roots are modified in place, so they must not be shared yet
+        if (!isUnshared(kept, true) || !isUnshared(copy, true)) {
+            return false;
+        }
+
+        // the remote sources that read the kept copy (or copies already replaced by it) and the new copy
+        Map<PlanNodeId, RemoteSourceNode> keptReaders = new LinkedHashMap<>();
+        for (PlanFragmentId consumerId : consumers.get(keptId)) {
+            for (RemoteSourceNode remoteSource : subPlans.get(consumerId).getFragment().getRemoteSourceNodes()) {
+                if (remoteSource.getSourceFragmentIds().stream().anyMatch(id -> replacements.getOrDefault(id, id).equals(keptId))) {
+                    if (remoteSource.getSourceFragmentIds().size() != 1) {
+                        return false;
+                    }
+                    keptReaders.put(remoteSource.getId(), remoteSource);
+                }
+            }
+        }
+        RemoteSourceNode copyReader = getConsumingRemoteSource(subPlans.get(parents.get(copyId)).getFragment(), copyId);
+        if (copyReader.getSourceFragmentIds().size() != 1 || keptReaders.isEmpty()) {
+            return false;
+        }
+
+        List<Expression> keptResidual = new ArrayList<>();
+        List<Expression> copyResidual = new ArrayList<>();
+        for (FilterDifference difference : matcher.filterDifferences) {
+            if (!isLiftable(kept, difference.left().getId(), SymbolsExtractor.extractUnique(difference.leftOnly())) ||
+                    !isLiftable(copy, difference.right().getId(), SymbolsExtractor.extractUnique(difference.rightOnly()))) {
+                return false;
+            }
+            keptResidual.addAll(difference.leftOnly());
+            copyResidual.addAll(difference.rightOnly());
+        }
+
+        Map<PlanFragmentId, Map<PlanNodeId, PlanNode>> rewrites = new HashMap<>();
+        for (ScanDifference difference : matcher.scanDifferences) {
+            Optional<TableHandle> common = metadata.orElseThrow().getCommonTableHandle(session.orElseThrow(), difference.left().getTable(), difference.right().getTable());
+            if (common.isEmpty()) {
+                return false;
+            }
+            TableScanNode scan = difference.left();
+            rewrites.computeIfAbsent(difference.fragmentId(), _ -> new HashMap<>()).put(scan.getId(), new TableScanNode(
+                    scan.getId(),
+                    common.get(),
+                    scan.getOutputSymbols(),
+                    scan.getAssignments(),
+                    scan.getEnforcedConstraint(),
+                    scan.getStatistics(),
+                    scan.isUpdateTarget(),
+                    scan.getUseConnectorNodePartitioning()));
+        }
+        for (FilterDifference difference : matcher.filterDifferences) {
+            FilterNode filter = difference.left();
+            Set<Expression> leftOnly = ImmutableSet.copyOf(difference.leftOnly());
+            Optional<Expression> disjunction = Optional.empty();
+            if (!difference.leftOnly().isEmpty() && !difference.rightOnly().isEmpty()) {
+                List<Expression> rightOnly = difference.rightOnly().stream()
+                        .map(difference.reverseMapper()::map)
+                        .collect(toImmutableList());
+                disjunction = Optional.of(or(and(difference.leftOnly()), and(rightOnly)));
+            }
+            // the disjunction takes the place of the first conjunct it replaces, so that conjuncts are evaluated in the same order
+            List<Expression> conjuncts = new ArrayList<>();
+            for (Expression conjunct : extractConjuncts(filter.getPredicate())) {
+                if (!leftOnly.contains(conjunct)) {
+                    conjuncts.add(conjunct);
+                }
+                else if (disjunction.isPresent()) {
+                    conjuncts.add(disjunction.get());
+                    disjunction = Optional.empty();
+                }
+            }
+            // a filter on dynamic filters only is fine, the source is a table scan
+            rewrites.computeIfAbsent(difference.fragmentId(), _ -> new HashMap<>()).put(filter.getId(), new FilterNode(filter.getId(), filter.getSource(), combineConjuncts(conjuncts)));
+        }
+
+        for (Map.Entry<PlanFragmentId, Map<PlanNodeId, PlanNode>> entry : rewrites.entrySet()) {
+            SubPlan subPlan = subPlans.get(entry.getKey());
+            PlanFragment fragment = subPlan.getFragment();
+            PlanNode root = SimplePlanRewriter.rewriteWith(new ReplaceNodes(entry.getValue()), fragment.getRoot());
+            subPlans.put(entry.getKey(), new SubPlan(withRoot(fragment, root), subPlan.getChildren()));
+        }
+
+        List<Symbol> keptLayout = kept.getFragment().getOutputPartitioningScheme().getOutputLayout();
+        if (!keptResidual.isEmpty()) {
+            for (RemoteSourceNode reader : keptReaders.values()) {
+                addResidualFilter(reader, keptLayout, combineConjuncts(keptResidual));
+            }
+        }
+        if (!copyResidual.isEmpty()) {
+            addResidualFilter(copyReader, copy.getFragment().getOutputPartitioningScheme().getOutputLayout(), combineConjuncts(copyResidual));
+        }
+        return true;
+    }
+
+    private void addResidualFilter(RemoteSourceNode reader, List<Symbol> sourceLayout, Expression predicate)
+    {
+        // the remote source reads the output layout of its source fragment by position
+        Map<Symbol, Symbol> mapping = new HashMap<>();
+        for (int i = 0; i < sourceLayout.size(); i++) {
+            mapping.put(sourceLayout.get(i), reader.getOutputSymbols().get(i));
+        }
+        Expression mapped = new SymbolMapper(symbol -> requireNonNull(mapping.get(symbol), "symbol is not in the output layout")).map(predicate);
+        residualFilters.computeIfAbsent(reader.getId(), _ -> new ArrayList<>()).add(mapped);
+    }
+
+    private boolean isUnshared(SubPlan subPlan, boolean root)
+    {
+        PlanFragmentId id = subPlan.getFragment().getId();
+        if (!root && (replacements.containsKey(id) || replacements.containsValue(id) || consumers.getOrDefault(id, List.of()).size() > 1)) {
+            return false;
+        }
+        return subPlans.get(id).getChildren().stream()
+                .allMatch(child -> isUnshared(subPlans.get(child.getFragment().getId()), false));
+    }
+
+    /**
+     * Whether a filter on {@code symbols} at node {@code target} returns the same output of the fragment subtree
+     * when it is applied on the output of the subtree instead.
+     */
+    private boolean isLiftable(SubPlan subPlan, PlanNodeId target, Set<Symbol> symbols)
+    {
+        PlanFragment fragment = subPlan.getFragment();
+        if (!fragment.getOutputPartitioningScheme().getOutputLayout().containsAll(symbols)) {
+            return false;
+        }
+        return liftablePath(fragment.getRoot(), target, symbols).orElse(false);
+    }
+
+    // empty if the target is not in the plan below node
+    private Optional<Boolean> liftablePath(PlanNode node, PlanNodeId target, Set<Symbol> symbols)
+    {
+        if (node.getId().equals(target)) {
+            return Optional.of(true);
+        }
+        if (node instanceof RemoteSourceNode remoteSource) {
+            for (PlanFragmentId sourceId : remoteSource.getSourceFragmentIds()) {
+                PlanFragment source = subPlans.get(sourceId).getFragment();
+                Optional<Boolean> result = liftablePath(source.getRoot(), target, symbols);
+                if (result.isPresent()) {
+                    List<Symbol> layout = source.getOutputPartitioningScheme().getOutputLayout();
+                    boolean passed = symbols.stream().allMatch(symbol -> layout.contains(symbol) && remoteSource.getOutputSymbols().get(layout.indexOf(symbol)).equals(symbol));
+                    return Optional.of(result.get() && passed);
+                }
+            }
+            return Optional.empty();
+        }
+        for (int i = 0; i < node.getSources().size(); i++) {
+            Optional<Boolean> result = liftablePath(node.getSources().get(i), target, symbols);
+            if (result.isPresent()) {
+                return Optional.of(result.get() && commutes(node, i, symbols));
+            }
+        }
+        return Optional.empty();
+    }
+
+    // whether a filter on symbols of source i of node can be applied on the output of node instead
+    private static boolean commutes(PlanNode node, int source, Set<Symbol> symbols)
+    {
+        return switch (node) {
+            case FilterNode _, DynamicFilterSourceNode _ -> true;
+            case ProjectNode project -> symbols.stream().allMatch(symbol -> symbol.toSymbolReference().equals(project.getAssignments().get(symbol)));
+            case JoinNode join -> join.getType() == INNER && join.getOutputSymbols().containsAll(symbols);
+            case SemiJoinNode _ -> source == 0;
+            case AggregationNode aggregation -> aggregation.getGroupingSetCount() == 1 &&
+                    aggregation.getGroupIdSymbol().isEmpty() &&
+                    aggregation.getGroupingKeys().containsAll(symbols);
+            case ExchangeNode exchange -> symbols.stream().allMatch(symbol -> {
+                int index = exchange.getOutputSymbols().indexOf(symbol);
+                return index >= 0 && exchange.getInputs().get(source).get(index).equals(symbol);
+            });
+            default -> false;
+        };
+    }
+
+    private static PlanFragment withRoot(PlanFragment fragment, PlanNode root)
+    {
+        return new PlanFragment(
+                fragment.getId(),
+                root,
+                fragment.getSymbols(),
+                fragment.getPartitioning(),
+                fragment.getPartitionCount(),
+                fragment.getPartitionedSources(),
+                fragment.getOutputPartitioningScheme(),
+                fragment.getOutputSkewedBucketCount(),
+                fragment.getStatsAndCosts(),
+                fragment.getActiveCatalogs(),
+                fragment.getLanguageFunctions());
+    }
+
+    private static class ReplaceNodes
+            extends SimplePlanRewriter<Void>
+    {
+        private final Map<PlanNodeId, PlanNode> replacements;
+
+        private ReplaceNodes(Map<PlanNodeId, PlanNode> replacements)
+        {
+            this.replacements = requireNonNull(replacements, "replacements is null");
+        }
+
+        @Override
+        protected PlanNode visitPlan(PlanNode node, RewriteContext<Void> context)
+        {
+            PlanNode replacement = replacements.get(node.getId());
+            if (replacement == null) {
+                return context.defaultRewrite(node);
+            }
+            // replaced nodes are table scans and filters over table scans
+            List<PlanNode> sources = replacement.getSources().stream()
+                    .map(source -> replacements.getOrDefault(source.getId(), source))
+                    .collect(toImmutableList());
+            return sources.equals(replacement.getSources()) ? replacement : replacement.replaceChildren(sources);
+        }
     }
 
     private boolean isEligible(SubPlan subPlan)
@@ -340,18 +627,7 @@ public final class CommonFragmentDeduplicator
         PlanFragment fragment = subPlan.getFragment();
         PlanNode root = SimplePlanRewriter.rewriteWith(new Rewriter(Optional.ofNullable(allowedDynamicFilters.get(id))), fragment.getRoot());
         if (root != fragment.getRoot()) {
-            fragment = new PlanFragment(
-                    fragment.getId(),
-                    root,
-                    fragment.getSymbols(),
-                    fragment.getPartitioning(),
-                    fragment.getPartitionCount(),
-                    fragment.getPartitionedSources(),
-                    fragment.getOutputPartitioningScheme(),
-                    fragment.getOutputSkewedBucketCount(),
-                    fragment.getStatsAndCosts(),
-                    fragment.getActiveCatalogs(),
-                    fragment.getLanguageFunctions());
+            fragment = withRoot(fragment, root);
         }
         SubPlan result = new SubPlan(fragment, ImmutableList.copyOf(children.values()));
         rebuilt.put(id, result);
@@ -374,10 +650,15 @@ public final class CommonFragmentDeduplicator
             List<PlanFragmentId> sourceFragmentIds = node.getSourceFragmentIds().stream()
                     .map(id -> replacements.getOrDefault(id, id))
                     .collect(toImmutableList());
-            if (sourceFragmentIds.equals(node.getSourceFragmentIds())) {
-                return node;
+            PlanNode result = node;
+            if (!sourceFragmentIds.equals(node.getSourceFragmentIds())) {
+                result = new RemoteSourceNode(node.getId(), sourceFragmentIds, node.getOutputSymbols(), node.getOrderingScheme(), node.getExchangeType(), node.getRetryPolicy());
             }
-            return new RemoteSourceNode(node.getId(), sourceFragmentIds, node.getOutputSymbols(), node.getOrderingScheme(), node.getExchangeType(), node.getRetryPolicy());
+            List<Expression> residual = residualFilters.get(node.getId());
+            if (residual != null) {
+                result = new FilterNode(new PlanNodeId(node.getId() + "_residual_" + residualFilterCount++), result, combineConjuncts(residual));
+            }
+            return result;
         }
 
         @Override
@@ -421,11 +702,16 @@ public final class CommonFragmentDeduplicator
         // whether the left or right copy loses a dynamic filter on a scan that is not small
         private boolean leftLosesFilter;
         private boolean rightLosesFilter;
+        // whether filters on table scans and the table handles may differ
+        private final boolean allowScanDifferences;
+        private final List<FilterDifference> filterDifferences = new ArrayList<>();
+        private final List<ScanDifference> scanDifferences = new ArrayList<>();
 
-        private Matcher(SubPlan left, SubPlan right)
+        private Matcher(SubPlan left, SubPlan right, boolean allowScanDifferences)
         {
             this.left = left;
             this.right = right;
+            this.allowScanDifferences = allowScanDifferences;
             this.leftProduced = producedDynamicFilters.get(left.getFragment().getId());
             this.rightProduced = producedDynamicFilters.get(right.getFragment().getId());
             this.maxScanRows = maxScanRows(left);
@@ -629,8 +915,15 @@ public final class CommonFragmentDeduplicator
 
         private boolean tableScan(TableScanNode left, TableScanNode right, SymbolMapping mapping)
         {
-            if (!left.getTable().equals(right.getTable()) ||
-                    left.isUpdateTarget() != right.isUpdateTarget() ||
+            if (!left.getTable().equals(right.getTable())) {
+                if (!allowScanDifferences ||
+                        !left.getTable().catalogHandle().equals(right.getTable().catalogHandle()) ||
+                        !left.getEnforcedConstraint().equals(right.getEnforcedConstraint())) {
+                    return false;
+                }
+                scanDifferences.add(new ScanDifference(currentLeftFragment.getId(), left, right));
+            }
+            if (left.isUpdateTarget() != right.isUpdateTarget() ||
                     !left.getUseConnectorNodePartitioning().equals(right.getUseConnectorNodePartitioning()) ||
                     left.getOutputSymbols().size() != right.getOutputSymbols().size()) {
                 return false;
@@ -660,7 +953,7 @@ public final class CommonFragmentDeduplicator
             List<Expression> leftStatic = leftResult.staticConjuncts().stream()
                     .map(mapping.mapper()::map)
                     .collect(toImmutableList());
-            if (!leftStatic.equals(rightResult.staticConjuncts())) {
+            if (!leftStatic.equals(rightResult.staticConjuncts()) && !scanFilterDifference(left, right, leftResult.staticConjuncts(), leftStatic, rightResult.staticConjuncts(), mapping)) {
                 return false;
             }
             List<DynamicFilters.Descriptor> leftDynamic = leftResult.dynamicConjuncts().stream()
@@ -685,6 +978,29 @@ public final class CommonFragmentDeduplicator
                     return false;
                 }
             }
+            return true;
+        }
+
+        private boolean scanFilterDifference(FilterNode left, FilterNode right, List<Expression> leftStatic, List<Expression> mappedLeftStatic, List<Expression> rightStatic, SymbolMapping mapping)
+        {
+            if (!allowScanDifferences ||
+                    !(left.getSource() instanceof TableScanNode) ||
+                    !(right.getSource() instanceof TableScanNode) ||
+                    !rightStatic.stream().allMatch(DeterminismEvaluator::isDeterministic)) {
+                return false;
+            }
+            Set<Expression> rightSet = ImmutableSet.copyOf(rightStatic);
+            Set<Expression> mappedLeftSet = ImmutableSet.copyOf(mappedLeftStatic);
+            List<Expression> leftOnly = new ArrayList<>();
+            for (int i = 0; i < leftStatic.size(); i++) {
+                if (!rightSet.contains(mappedLeftStatic.get(i))) {
+                    leftOnly.add(leftStatic.get(i));
+                }
+            }
+            List<Expression> rightOnly = rightStatic.stream()
+                    .filter(conjunct -> !mappedLeftSet.contains(conjunct))
+                    .collect(toImmutableList());
+            filterDifferences.add(new FilterDifference(currentLeftFragment.getId(), left, right, ImmutableList.copyOf(leftOnly), rightOnly, mapping.reverseMapper()));
             return true;
         }
 
@@ -988,5 +1304,17 @@ public final class CommonFragmentDeduplicator
         {
             return mapper;
         }
+
+        // maps symbols of the right fragment to the left fragment, for symbols bound when it is called
+        SymbolMapper reverseMapper()
+        {
+            Map<Symbol, Symbol> reverse = ImmutableMap.copyOf(backward);
+            return new SymbolMapper(symbol -> requireNonNull(reverse.get(symbol), "symbol is not mapped"));
+        }
     }
+
+    // static conjuncts of a filter over a table scan that only one of two similar copies has, in the symbols of that copy
+    private record FilterDifference(PlanFragmentId fragmentId, FilterNode left, FilterNode right, List<Expression> leftOnly, List<Expression> rightOnly, SymbolMapper reverseMapper) {}
+
+    private record ScanDifference(PlanFragmentId fragmentId, TableScanNode left, TableScanNode right) {}
 }

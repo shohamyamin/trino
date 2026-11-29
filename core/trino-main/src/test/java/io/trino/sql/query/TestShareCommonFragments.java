@@ -208,6 +208,58 @@ public class TestShareCommonFragments
     }
 
     @Test
+    public void testSharedWhenFiltersOnGroupingKeysDiffer()
+    {
+        // the copies differ by filters on a grouping key, the shared copy reads the rows of both and each consumer filters its own
+        assertShared(
+                withoutDynamicFiltering(),
+                """
+                WITH t AS (SELECT custkey, orderpriority, sum(totalprice) total, count(*) orders FROM orders GROUP BY custkey, orderpriority)
+                SELECT a.custkey, a.total, a.orders, b.total, b.orders
+                FROM t a JOIN t b ON a.custkey = b.custkey
+                WHERE a.orderpriority = '1-URGENT' AND b.orderpriority = '2-HIGH'
+                """);
+
+        // the filtered column of a dimension table reaches the output through joins and the aggregation
+        assertShared(
+                """
+                WITH t AS (
+                    SELECT c.custkey, n.name nation, sum(o.totalprice) total
+                    FROM orders o, customer c, nation n
+                    WHERE o.custkey = c.custkey AND c.nationkey = n.nationkey
+                    GROUP BY c.custkey, n.name)
+                SELECT a.nation, count(*), sum(a.total), sum(b.total)
+                FROM t a JOIN t b ON a.custkey % 100 = b.custkey % 100
+                WHERE a.nation = 'FRANCE' AND b.nation IN ('GERMANY', 'FRANCE')
+                GROUP BY a.nation
+                """);
+
+        // one copy is not filtered
+        assertShared(
+                withoutDynamicFiltering(),
+                """
+                WITH t AS (SELECT custkey, orderpriority, sum(totalprice) total FROM orders GROUP BY custkey, orderpriority)
+                SELECT a.custkey, a.orderpriority, a.total, b.total
+                FROM t a JOIN t b ON a.custkey = b.custkey AND a.orderpriority = b.orderpriority
+                WHERE a.orderpriority = '1-URGENT'
+                """);
+    }
+
+    @Test
+    public void testNotSharedWhenFilteredColumnIsAggregated()
+    {
+        // the filtered column does not reach the output of the copies, so their rows cannot be told apart
+        assertNotShared(
+                withoutDynamicFiltering(),
+                """
+                SELECT a.custkey, a.total, b.total
+                FROM (SELECT custkey, sum(totalprice) total FROM orders WHERE orderpriority = '1-URGENT' GROUP BY custkey) a
+                JOIN (SELECT custkey, sum(totalprice) total FROM orders WHERE orderpriority = '2-HIGH' GROUP BY custkey) b
+                ON a.custkey = b.custkey
+                """);
+    }
+
+    @Test
     public void testNotSharedWhenNonDeterministic()
     {
         assertNotShared(
@@ -261,6 +313,13 @@ public class TestShareCommonFragments
     private void assertNotShared(@Language("SQL") String sql)
     {
         assertThat(fragmentCount(shared, sql)).isEqualTo(fragmentCount(notShared, sql));
+    }
+
+    private void assertNotShared(Session session, @Language("SQL") String sql)
+    {
+        Session sharedSession = Session.builder(session).setSystemProperty(SHARE_COMMON_FRAGMENTS, "true").build();
+        Session notSharedSession = Session.builder(session).setSystemProperty(SHARE_COMMON_FRAGMENTS, "false").build();
+        assertThat(fragmentCount(sharedSession, sql)).isEqualTo(fragmentCount(notSharedSession, sql));
     }
 
     private int fragmentCount(Session session, @Language("SQL") String sql)

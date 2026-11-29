@@ -163,7 +163,7 @@ public class PlanFragmenter
         SubPlan subPlan = fragmenter.buildRootFragment(root, properties);
         subPlan = reassignPartitioningHandleIfNecessary(session, subPlan);
         if (isShareCommonFragments(session) && getRetryPolicy(session) == RetryPolicy.NONE && unchangedSubPlans.isEmpty()) {
-            subPlan = CommonFragmentDeduplicator.deduplicate(subPlan, getShareCommonFragmentsMaxSize(session));
+            subPlan = CommonFragmentDeduplicator.deduplicate(subPlan, getShareCommonFragmentsMaxSize(session), session, metadata);
         }
 
         checkState(!isForceSingleNodeOutput(session) || subPlan.getFragment().getPartitioning().isSingleNode(), "Root of PlanFragment is not single node");
