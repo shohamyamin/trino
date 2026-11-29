@@ -35,6 +35,7 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.iterative.rule.test.RuleTester;
+import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.PlanNode;
 import org.junit.jupiter.api.Test;
@@ -47,6 +48,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.MERGE_CROSS_JOINED_GLOBAL_AGGREGATIONS;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -101,6 +103,58 @@ public class TestMergeCrossJoinedGlobalAggregationsRule
                             countWhereNull(p, constrained, p.symbol("a2", BIGINT), Optional.empty(), 2)))
                     .doesNotFire();
         }
+    }
+
+    @Test
+    public void testDoNotMergeJoinsOfDifferentTableHandles()
+    {
+        try (RuleTester tester = ruleTester()) {
+            TableHandle table = tester.getCurrentCatalogTableHandle(SCHEMA, TABLE.getTableName());
+            TableHandle readsA = withColumns(table, ImmutableList.of(COLUMN_A));
+            MockConnectorTableHandle handle = (MockConnectorTableHandle) readsA.connectorHandle();
+            TableHandle constrained = new TableHandle(
+                    readsA.catalogHandle(),
+                    new MockConnectorTableHandle(
+                            handle.getTableName(),
+                            TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN_A, Domain.singleValue(BIGINT, 1L))),
+                            handle.getColumns()),
+                    readsA.transaction());
+
+            tester.assertThat(new MergeCrossJoinedGlobalAggregations(tester.getMetadata()))
+                    .withSession(session())
+                    .on(p -> p.join(
+                            JoinType.INNER,
+                            countOverJoin(p, readsA, readsA, true, 1),
+                            countOverJoin(p, constrained, readsA, false, 2)))
+                    .doesNotFire();
+
+            // the same tables with a different filter of one table are merged
+            tester.assertThat(new MergeCrossJoinedGlobalAggregations(tester.getMetadata()))
+                    .withSession(session())
+                    .on(p -> p.join(
+                            JoinType.INNER,
+                            countOverJoin(p, readsA, readsA, true, 1),
+                            countOverJoin(p, readsA, readsA, false, 2)))
+                    .matches(anyTree(node(
+                            JoinNode.class,
+                            tableScan(readsA.connectorHandle()::equals, TupleDomain.all(), ImmutableMap.of()),
+                            tableScan(readsA.connectorHandle()::equals, TupleDomain.all(), ImmutableMap.of()))));
+        }
+    }
+
+    private static PlanNode countOverJoin(PlanBuilder p, TableHandle left, TableHandle right, boolean filterLeft, int id)
+    {
+        Symbol leftSymbol = p.symbol("left_" + id, BIGINT);
+        Symbol rightSymbol = p.symbol("right_" + id, BIGINT);
+        PlanNode leftScan = p.tableScan(left, ImmutableList.of(leftSymbol), ImmutableMap.of(leftSymbol, COLUMN_A));
+        return p.aggregation(aggregation -> aggregation
+                .globalGrouping()
+                .addAggregation(p.symbol("count_" + id, BIGINT), PlanBuilder.aggregation("count", ImmutableList.of()), ImmutableList.of())
+                .source(p.join(
+                        JoinType.INNER,
+                        filterLeft ? p.filter(new IsNull(leftSymbol.toSymbolReference()), leftScan) : leftScan,
+                        p.tableScan(right, ImmutableList.of(rightSymbol), ImmutableMap.of(rightSymbol, COLUMN_A)),
+                        new JoinNode.EquiJoinClause(leftSymbol, rightSymbol))));
     }
 
     private static RuleTester ruleTester()

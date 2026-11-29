@@ -99,6 +99,10 @@ with a few selective subqueries over a large table benefit most. The rule
 applies only if all aggregations read the same table with the same table
 handle, apart from the selected columns.
 
+The aggregations can also read joins of tables, for example one subquery per
+time period over the same fact table and dimension tables. They are merged
+when the joins are the same, except for the filter of one table.
+
 ## `optimizer.push-table-write-through-union`
 
 - **Type:** {ref}`prop-type-boolean`

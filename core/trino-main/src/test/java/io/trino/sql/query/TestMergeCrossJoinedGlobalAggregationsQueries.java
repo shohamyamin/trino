@@ -89,6 +89,51 @@ public class TestMergeCrossJoinedGlobalAggregationsQueries
     }
 
     @Test
+    public void testSubqueriesOverJoins()
+    {
+        assertSameResults(
+                """
+                SELECT
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey JOIN customer c ON o.custkey = c.custkey
+                        WHERE c.mktsegment = 'BUILDING' AND o.orderdate < DATE '1994-01-01'),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey JOIN customer c ON o.custkey = c.custkey
+                        WHERE c.mktsegment = 'BUILDING' AND o.orderdate >= DATE '1994-01-01' AND o.orderdate < DATE '1996-01-01'),
+                    (SELECT sum(l.extendedprice) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey JOIN customer c ON o.custkey = c.custkey
+                        WHERE c.mktsegment = 'BUILDING' AND o.orderdate >= DATE '1995-01-01'),
+                    (SELECT max(o.totalprice) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey JOIN customer c ON o.custkey = c.custkey
+                        WHERE c.mktsegment = 'BUILDING')
+                """);
+
+        // filters of a table that is joined, overlapping and empty ranges, sums over projected inputs
+        assertSameResults(
+                """
+                SELECT
+                    (SELECT sum(l.extendedprice * (1 - l.discount)) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderpriority = '1-URGENT'),
+                    (SELECT sum(l.extendedprice * (1 - l.discount)) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderpriority IN ('1-URGENT', '2-HIGH')),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderpriority = 'none'),
+                    (SELECT count(DISTINCT l.partkey) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderpriority = '5-LOW')
+                """);
+
+        // the filter of the joined fact table differs
+        assertSameResults(
+                """
+                SELECT
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE l.quantity < 10 AND o.orderstatus = 'F'),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE l.quantity >= 10 AND o.orderstatus = 'F'),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderstatus = 'F')
+                """);
+
+        // null predicate and an expression that fails for the rows of the other subquery
+        assertSameResults(
+                """
+                SELECT
+                    (SELECT sum(1 / (l.quantity - 1)) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE l.quantity > 1 AND o.orderstatus = 'F'),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE l.quantity = 1 AND o.orderstatus = 'F'),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE nullif(o.orderstatus, 'F') = 'O')
+                """);
+    }
+
+    @Test
     public void testNoMatchingRows()
     {
         assertThat(assertions.query(merged,
