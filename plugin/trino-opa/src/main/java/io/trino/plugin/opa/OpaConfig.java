@@ -37,6 +37,7 @@ public class OpaConfig
     private Optional<URI> opaBatchColumnMaskingUri = Optional.empty();
     private Optional<Path> additionalContextFile = Optional.empty();
     private Set<String> extraCredentialsKeys = ImmutableSet.of();
+    private boolean deduplicateQueryRequests = true;
 
     @NotNull
     public URI getOpaUri()
@@ -170,6 +171,19 @@ public class OpaConfig
     public OpaConfig setExtraCredentialsKeys(Set<String> extraCredentialsKeys)
     {
         this.extraCredentialsKeys = ImmutableSet.copyOf(extraCredentialsKeys);
+        return this;
+    }
+
+    public boolean isDeduplicateQueryRequests()
+    {
+        return deduplicateQueryRequests;
+    }
+
+    @Config("opa.deduplicate-query-requests")
+    @ConfigDescription("Send identical requests of one query (same query id, identity, operation and resource) to OPA only once and reuse the response within that query")
+    public OpaConfig setDeduplicateQueryRequests(boolean deduplicateQueryRequests)
+    {
+        this.deduplicateQueryRequests = deduplicateQueryRequests;
         return this;
     }
 }

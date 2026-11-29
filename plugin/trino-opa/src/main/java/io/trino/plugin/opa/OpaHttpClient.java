@@ -13,12 +13,15 @@
  */
 package io.trino.plugin.opa;
 
+import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.FluentFuture;
+import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
 import io.airlift.http.client.FullJsonResponseHandler;
 import io.airlift.http.client.HttpClient;
@@ -27,6 +30,7 @@ import io.airlift.http.client.JsonBodyGenerator;
 import io.airlift.http.client.Request;
 import io.airlift.json.JsonCodec;
 import io.airlift.log.Logger;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.plugin.opa.schema.OpaBatchQueryResult;
 import io.trino.plugin.opa.schema.OpaColumnMaskQueryResult;
 import io.trino.plugin.opa.schema.OpaQuery;
@@ -51,13 +55,16 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.net.MediaType.JSON_UTF_8;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.JsonBodyGenerator.jsonBodyGenerator;
 import static io.airlift.http.client.Request.Builder.preparePost;
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
+import static java.util.concurrent.TimeUnit.MINUTES;
 
 public class OpaHttpClient
 {
@@ -66,6 +73,10 @@ public class OpaHttpClient
     private final Executor executor;
     private final boolean logRequests;
     private final boolean logResponses;
+    // Responses of the requests of running queries, so that identical requests of one query (same
+    // query id, identity, operation and resource) are sent to OPA once. The query id is part of
+    // the key, so responses are never shared between queries.
+    private final Optional<Cache<QueryRequestKey, FluentFuture<?>>> queryResponses;
     private static final Logger log = Logger.get(OpaHttpClient.class);
 
     @Inject
@@ -80,9 +91,51 @@ public class OpaHttpClient
         this.executor = requireNonNull(executor, "executor is null");
         this.logRequests = config.getLogRequests();
         this.logResponses = config.getLogResponses();
+        this.queryResponses = config.isDeduplicateQueryRequests()
+                ? Optional.of(EvictableCacheBuilder.newBuilder()
+                              .maximumSize(10_000)
+                              .expireAfterWrite(1, MINUTES)
+                              .build())
+                : Optional.empty();
     }
 
     public <T> FluentFuture<T> submitOpaRequest(OpaQueryInput input, URI uri, JsonCodec<T> deserializer)
+    {
+        if (queryResponses.isEmpty() || input.context().queryId().isEmpty()) {
+            return sendOpaRequest(input, uri, deserializer);
+        }
+        Cache<QueryRequestKey, FluentFuture<?>> cache = queryResponses.get();
+        QueryRequestKey key = new QueryRequestKey(uri, deserializer, input);
+        FluentFuture<?> response;
+        try {
+            response = uncheckedCacheGet(cache, key, () -> sendOpaRequest(input, uri, deserializer));
+        }
+        catch (UncheckedExecutionException e) {
+            if (e.getCause() instanceof OpaQueryException queryException) {
+                throw queryException;
+            }
+            throw e;
+        }
+        // A failed request is not reused, an identical request later in the query is sent again
+        Futures.addCallback(response, new FutureCallback<Object>()
+        {
+            @Override
+            public void onSuccess(Object result) {}
+
+            @Override
+            public void onFailure(Throwable throwable)
+            {
+                cache.asMap().remove(key, response);
+            }
+        }, directExecutor());
+        // the key contains the deserializer, so the response has its type
+        @SuppressWarnings("unchecked")
+        FluentFuture<T> typedResponse = (FluentFuture<T>) response;
+        // callers must not cancel the request for other callers
+        return FluentFuture.from(Futures.nonCancellationPropagating(typedResponse));
+    }
+
+    private <T> FluentFuture<T> sendOpaRequest(OpaQueryInput input, URI uri, JsonCodec<T> deserializer)
     {
         Request request;
         JsonBodyGenerator<OpaQuery> requestBodyGenerator;
@@ -224,5 +277,15 @@ public class OpaHttpClient
                                 .map(Optional::get)
                                 .collect(toImmutableList()),
                         executor));
+    }
+
+    private record QueryRequestKey(URI uri, JsonCodec<?> deserializer, OpaQueryInput input)
+    {
+        private QueryRequestKey
+        {
+            requireNonNull(uri, "uri is null");
+            requireNonNull(deserializer, "deserializer is null");
+            requireNonNull(input, "input is null");
+        }
     }
 }
