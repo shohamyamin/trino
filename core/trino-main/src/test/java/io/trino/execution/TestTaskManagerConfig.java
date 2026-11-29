@@ -56,7 +56,7 @@ public class TestTaskManagerConfig
                 .setClientTimeout(new Duration(2, TimeUnit.MINUTES))
                 .setMaxIndexMemoryUsage(DataSize.of(64, Unit.MEGABYTE))
                 .setShareIndexLoading(false)
-                .setMaxPartialAggregationMemoryUsage(DataSize.of(16, Unit.MEGABYTE))
+                .setMaxPartialAggregationMemoryUsage(DataSize.of(256, Unit.MEGABYTE))
                 .setMaxPartialTopNMemory(DataSize.of(16, Unit.MEGABYTE))
                 .setMaxLocalExchangeBufferSize(DataSize.of(128, Unit.MEGABYTE))
                 .setSinkMaxBufferSize(DataSize.of(32, Unit.MEGABYTE))
