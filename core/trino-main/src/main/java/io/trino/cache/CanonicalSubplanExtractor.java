@@ -550,8 +550,8 @@ public final class CanonicalSubplanExtractor
             CacheMetadata cacheMetadata = plannerContext.getCacheMetadata();
             TableHandle canonicalTableHandle = cacheMetadata.getCanonicalTableHandle(session, node.getTable());
             Optional<CacheTableId> tableId = cacheMetadata.getCacheTableId(session, canonicalTableHandle)
-                    // prepend catalog id
-                    .map(id -> new CacheTableId(node.getTable().catalogHandle().getId() + ":" + id));
+                    // prepend query id (experiment: cache only within one query) and catalog id
+                    .map(id -> new CacheTableId(session.getQueryId() + ":" + node.getTable().catalogHandle().getId() + ":" + id));
             if (tableId.isEmpty()) {
                 return Optional.empty();
             }
