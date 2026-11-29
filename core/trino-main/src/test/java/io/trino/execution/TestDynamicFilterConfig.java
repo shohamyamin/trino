@@ -34,14 +34,14 @@ public class TestDynamicFilterConfig
                 .setEnableDynamicFiltering(true)
                 .setEnableDynamicRowFiltering(true)
                 .setDynamicRowFilterSelectivityThreshold(0.7)
-                .setMaxDistinctValuesPerDriver(50_000)
-                .setMaxSizePerDriver(DataSize.of(4, MEGABYTE))
-                .setRangeRowLimitPerDriver(100_000)
-                .setMaxSizePerOperator(DataSize.of(5, MEGABYTE))
-                .setPartitionedMaxDistinctValuesPerDriver(20_000)
-                .setPartitionedMaxSizePerDriver(DataSize.of(200, KILOBYTE))
-                .setPartitionedRangeRowLimitPerDriver(30_000)
-                .setPartitionedMaxSizePerOperator(DataSize.of(5, MEGABYTE))
+                .setMaxDistinctValuesPerDriver(500_000)
+                .setMaxSizePerDriver(DataSize.of(40, MEGABYTE))
+                .setRangeRowLimitPerDriver(1_000_000)
+                .setMaxSizePerOperator(DataSize.of(50, MEGABYTE))
+                .setPartitionedMaxDistinctValuesPerDriver(200_000)
+                .setPartitionedMaxSizePerDriver(DataSize.of(2, MEGABYTE))
+                .setPartitionedRangeRowLimitPerDriver(300_000)
+                .setPartitionedMaxSizePerOperator(DataSize.of(50, MEGABYTE))
                 .setMaxSizePerFilter(DataSize.of(10, MEGABYTE)));
     }
 

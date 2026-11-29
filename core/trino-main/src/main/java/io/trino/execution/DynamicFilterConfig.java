@@ -24,7 +24,6 @@ import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
-import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 
 @DefunctConfig({
@@ -74,14 +73,14 @@ public class DynamicFilterConfig
      * When FTE is enabled dynamic filters are always collected over non partitioned data,
      * hence the dynamic-filtering.* limits applied.
      */
-    private int maxDistinctValuesPerDriver = 50_000;
-    private DataSize maxSizePerDriver = DataSize.of(4, MEGABYTE);
-    private int rangeRowLimitPerDriver = 100_000;
-    private DataSize maxSizePerOperator = DataSize.of(5, MEGABYTE);
-    private int partitionedMaxDistinctValuesPerDriver = 20_000;
-    private DataSize partitionedMaxSizePerDriver = DataSize.of(200, KILOBYTE);
-    private int partitionedRangeRowLimitPerDriver = 30_000;
-    private DataSize partitionedMaxSizePerOperator = DataSize.of(5, MEGABYTE);
+    private int maxDistinctValuesPerDriver = 500_000;
+    private DataSize maxSizePerDriver = DataSize.of(40, MEGABYTE);
+    private int rangeRowLimitPerDriver = 1_000_000;
+    private DataSize maxSizePerOperator = DataSize.of(50, MEGABYTE);
+    private int partitionedMaxDistinctValuesPerDriver = 200_000;
+    private DataSize partitionedMaxSizePerDriver = DataSize.of(2, MEGABYTE);
+    private int partitionedRangeRowLimitPerDriver = 300_000;
+    private DataSize partitionedMaxSizePerOperator = DataSize.of(50, MEGABYTE);
     private DataSize maxSizePerFilter = DataSize.of(10, MEGABYTE);
 
     public boolean isEnableDynamicFiltering()
