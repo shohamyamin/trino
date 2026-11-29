@@ -23,12 +23,12 @@ import jakarta.validation.constraints.Min;
 
 public class CacheConfig
 {
-    private boolean enabled;
+    private boolean enabled = true;
     private double revokingThreshold = 0.9;
     private double revokingTarget = 0.7;
     private boolean cacheCommonSubqueriesEnabled = true;
-    private boolean cacheAggregationsEnabled = true;
-    private boolean cacheProjectionsEnabled = true;
+    private boolean cacheAggregationsEnabled;
+    private boolean cacheProjectionsEnabled;
     private DataSize maxSplitSize = DataSize.of(256, DataSize.Unit.MEGABYTE);
     // The minimum number of splits with distinct CacheSplitID that should be processed by a worker
     // before scheduling splits with the same CacheSplitID on the same worker again.

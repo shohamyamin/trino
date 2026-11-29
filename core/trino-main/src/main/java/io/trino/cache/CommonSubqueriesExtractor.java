@@ -585,7 +585,7 @@ public final class CommonSubqueriesExtractor
         if (tupleDomain.isAll() && predicate.equals(TRUE)) {
             return new PlanSignatureWithPredicate(
                     new PlanSignature(
-                            signatureKey,
+                            queryScoped(signatureKey),
                             orderedGroupByColumns,
                             projections,
                             projectionColumnsTypes),
@@ -626,7 +626,7 @@ public final class CommonSubqueriesExtractor
 
         return new PlanSignatureWithPredicate(
                 new PlanSignature(
-                        signatureKey,
+                        queryScoped(signatureKey),
                         orderedGroupByColumns,
                         projections,
                         projectionColumnsTypes),
@@ -927,6 +927,12 @@ public final class CommonSubqueriesExtractor
                 .add("orderBy", orderBy)
                 .add("count", count)
                 .toString());
+    }
+
+    // Benchmark experiment: never reuse cached pages of other queries, keep only intra-query sharing
+    private SignatureKey queryScoped(SignatureKey key)
+    {
+        return combine(key, "query=" + session.getQueryId());
     }
 
     @VisibleForTesting
