@@ -226,6 +226,7 @@ import io.trino.sql.planner.iterative.rule.ReplaceRedundantJoinWithSource;
 import io.trino.sql.planner.iterative.rule.ReplaceStddevWithSqrtOfVariance;
 import io.trino.sql.planner.iterative.rule.ReplaceWindowWithRowNumber;
 import io.trino.sql.planner.iterative.rule.RewriteExcludeColumnsFunctionToProjection;
+import io.trino.sql.planner.iterative.rule.RewriteSelfAggregationToWindow;
 import io.trino.sql.planner.iterative.rule.RewriteSpatialPartitioningAggregation;
 import io.trino.sql.planner.iterative.rule.RewriteTableFunctionToTableScan;
 import io.trino.sql.planner.iterative.rule.SimplifyCountOverConstant;
@@ -618,7 +619,17 @@ public class PlanOptimizers
                                 .addAll(new PushFilterThroughCountAggregation(plannerContext).rules()) // must run after PredicatePushDown and after TransformFilteringSemiJoinToInnerJoin
                                 .addAll(new PushFilterThroughBoolOrAggregation(plannerContext).rules())
                                 .add(new LimitBoolOrAggregationSource()) // must run after CheckSubqueryNodesAreRewritten
-                                .build()));
+                                .build()),
+                new IterativeOptimizer(
+                        "RewriteSelfAggregationToWindow",
+                        plannerContext,
+                        ruleStats,
+                        statsCalculator,
+                        costCalculator,
+                        ImmutableSet.of(
+                                // must run after PredicatePushDown, before joins are reordered and predicates are pushed into table scans
+                                new RewriteSelfAggregationToWindow(metadata),
+                                new RemoveRedundantIdentityProjections())));
 
         // Perform redirection before CBO rules to ensure stats from destination connector are used
         // Perform redirection before agg, topN, limit, sample etc. push down into table scan as the destination connector may support a different set of push downs

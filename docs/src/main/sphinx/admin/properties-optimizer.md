@@ -76,6 +76,31 @@ Enabling this optimization can substantially speed up queries by reducing the
 amount of data that needs to be processed by the join. However, it may slow down
 some queries that have very selective joins.
 
+## `optimizer.rewrite-self-aggregation-to-window`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `true`
+- **Session property:** `rewrite_self_aggregation_to_window`
+
+Computes `min`, `max` and `avg` of a correlated subquery over the same tables as the
+outer query with a window function over the rows of the outer query, instead of
+scanning the tables a second time, aggregating, and joining the result back. For
+example, the correlated subquery of the following query reads `lineitem` again:
+
+```
+SELECT sum(l.extendedprice) FROM lineitem l, part p
+    WHERE p.partkey = l.partkey AND p.brand = 'Brand#23'
+        AND l.quantity < (
+            SELECT avg(l2.quantity) FROM lineitem l2
+                WHERE l2.partkey = p.partkey);
+```
+
+The rewrite applies only when the outer query reads the same tables with the same
+predicates and joins, any further table is joined to the correlation key only, the
+correlation keys are not floating point, and the outer rows are estimated to be fewer than
+the rows of the subquery. The result is the same, except that `avg` of floating point values may
+differ in the last digits because the values are added in a different order.
+
 ## `optimizer.push-table-write-through-union`
 
 - **Type:** {ref}`prop-type-boolean`

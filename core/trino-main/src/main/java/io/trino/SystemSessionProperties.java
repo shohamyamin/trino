@@ -129,6 +129,7 @@ public final class SystemSessionProperties
     public static final String MARK_DISTINCT_STRATEGY = "mark_distinct_strategy";
     public static final String DISTINCT_AGGREGATIONS_STRATEGY = "distinct_aggregations_strategy";
     public static final String PREFER_PARTIAL_AGGREGATION = "prefer_partial_aggregation";
+    public static final String REWRITE_SELF_AGGREGATION_TO_WINDOW = "rewrite_self_aggregation_to_window";
     public static final String OPTIMIZE_TOP_N_RANKING = "optimize_top_n_ranking";
     public static final String MAX_GROUPING_SETS = "max_grouping_sets";
     public static final String ENABLE_STATS_CALCULATOR = "enable_stats_calculator";
@@ -617,6 +618,11 @@ public final class SystemSessionProperties
                         PREFER_PARTIAL_AGGREGATION,
                         "Prefer splitting aggregations into partial and final stages",
                         optimizerConfig.isPreferPartialAggregation(),
+                        false),
+                booleanProperty(
+                        REWRITE_SELF_AGGREGATION_TO_WINDOW,
+                        "Compute aggregates of a table that are compared with rows of the same table, as in correlated subqueries, with a window function instead of a second scan and join",
+                        optimizerConfig.isRewriteSelfAggregationToWindow(),
                         false),
                 booleanProperty(
                         OPTIMIZE_TOP_N_RANKING,
@@ -1516,6 +1522,11 @@ public final class SystemSessionProperties
     public static boolean preferPartialAggregation(Session session)
     {
         return session.getSystemProperty(PREFER_PARTIAL_AGGREGATION, Boolean.class);
+    }
+
+    public static boolean isRewriteSelfAggregationToWindow(Session session)
+    {
+        return session.getSystemProperty(REWRITE_SELF_AGGREGATION_TO_WINDOW, Boolean.class);
     }
 
     public static boolean isOptimizeTopNRanking(Session session)

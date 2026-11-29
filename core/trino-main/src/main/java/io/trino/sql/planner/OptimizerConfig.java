@@ -74,6 +74,7 @@ public class OptimizerConfig
     private MarkDistinctStrategy markDistinctStrategy;
     private DistinctAggregationsStrategy distinctAggregationsStrategy;
     private boolean preferPartialAggregation = true;
+    private boolean rewriteSelfAggregationToWindow = true;
     private boolean pushAggregationThroughOuterJoin = true;
     private boolean enableIntermediateAggregations;
     private boolean pushPartialAggregationThroughJoin = true;
@@ -518,6 +519,19 @@ public class OptimizerConfig
     public OptimizerConfig setPreferPartialAggregation(boolean value)
     {
         this.preferPartialAggregation = value;
+        return this;
+    }
+
+    public boolean isRewriteSelfAggregationToWindow()
+    {
+        return rewriteSelfAggregationToWindow;
+    }
+
+    @Config("optimizer.rewrite-self-aggregation-to-window")
+    @ConfigDescription("Compute aggregates of a table that are compared with rows of the same table, as in correlated subqueries, with a window function instead of a second scan and join")
+    public OptimizerConfig setRewriteSelfAggregationToWindow(boolean rewriteSelfAggregationToWindow)
+    {
+        this.rewriteSelfAggregationToWindow = rewriteSelfAggregationToWindow;
         return this;
     }
 
