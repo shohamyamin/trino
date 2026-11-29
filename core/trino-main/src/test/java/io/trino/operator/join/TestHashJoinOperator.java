@@ -91,6 +91,7 @@ import static io.trino.operator.JoinOperatorType.innerJoin;
 import static io.trino.operator.JoinOperatorType.lookupOuterJoin;
 import static io.trino.operator.JoinOperatorType.probeOuterJoin;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
+import static io.trino.operator.OperatorAssertion.assertOperatorEqualsIgnoreOrder;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.OperatorFactories.spillingJoin;
 import static io.trino.operator.SpillMetrics.SPILL_COUNT_METRIC_NAME;
@@ -198,6 +199,40 @@ public class TestHashJoinOperator
                 .build();
 
         assertOperatorEquals(joinOperatorFactory, taskContext.addPipelineContext(0, true, true, false).addDriverContext(), probeInput, expected);
+    }
+
+    @Test
+    public void testInnerJoinWithClusteredProbeKeys()
+    {
+        TaskContext taskContext = createTaskContext();
+
+        // build side has two rows for the keys 0..9
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(BIGINT, BIGINT));
+        for (long key = 0; key < 10; key++) {
+            buildPages.row(key, key * 100);
+            buildPages.row(key, key * 100 + 1);
+        }
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, false, taskContext, buildPages, Ints.asList(0), Optional.empty(), false, SINGLE_STREAM_SPILLER_FACTORY);
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
+
+        // probe keys come in runs: with matches, without matches and with nulls
+        Long[] probeKeys = {1L, 1L, 1L, null, 1L, 2L, 2L, 42L, 42L, 5L, 5L, 5L, 5L, null, null, 7L, 9L, 9L, 3L, 3L, 3L, 3L, 3L, 3L};
+        RowPagesBuilder probePages = rowPagesBuilder(ImmutableList.of(BIGINT, BIGINT));
+        MaterializedResult.Builder expectedBuilder = MaterializedResult.resultBuilder(concat(probePages.getTypes(), buildPages.getTypes()));
+        for (int i = 0; i < probeKeys.length; i++) {
+            probePages.row(probeKeys[i], (long) i);
+            if (probeKeys[i] != null && probeKeys[i] < 10) {
+                expectedBuilder.row(probeKeys[i], (long) i, probeKeys[i], probeKeys[i] * 100 + 1);
+                expectedBuilder.row(probeKeys[i], (long) i, probeKeys[i], probeKeys[i] * 100);
+            }
+        }
+        List<Page> probeInput = probePages.build();
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactory, probePages, Ints.asList(0), PARTITIONING_SPILLER_FACTORY, false);
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+
+        assertOperatorEqualsIgnoreOrder(joinOperatorFactory, taskContext.addPipelineContext(0, true, true, false).addDriverContext(), probeInput, expectedBuilder.build());
     }
 
     @Test

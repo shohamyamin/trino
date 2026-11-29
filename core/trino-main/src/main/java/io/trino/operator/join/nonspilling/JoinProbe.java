@@ -65,7 +65,7 @@ public class JoinProbe
         // if filter channels are not RLE encoded, then every probe
         // row might be unique and must be matched independently
         this.isRle = !hasFilter && hasOnlyRleBlocks(probePage);
-        joinPositionCache = fillCache(lookupSource, page, probePage, isRle);
+        joinPositionCache = fillCache(lookupSource, page, probePage, isRle, hasFilter);
     }
 
     public int[] getOutputChannels()
@@ -113,7 +113,8 @@ public class JoinProbe
             LookupSource lookupSource,
             Page page,
             Page probePage,
-            boolean isRle)
+            boolean isRle,
+            boolean hasFilter)
     {
         int positionCount = page.getPositionCount();
 
@@ -166,7 +167,7 @@ public class JoinProbe
                     // This way less code is in the if branch and CPU should be able to optimize branch prediction better
                     nonNullCount += isNull[i] ? 0 : 1;
                 }
-                lookupSource.getJoinPosition(positions, probePage, page, joinPositionCache);
+                getJoinPositions(lookupSource, positions, probePage, page, joinPositionCache, hasFilter);
                 return joinPositionCache;
             } // else fall back to non-null path
         }
@@ -174,9 +175,22 @@ public class JoinProbe
         for (int i = 0; i < positionCount; i++) {
             positions[i] = i;
         }
-        lookupSource.getJoinPosition(positions, probePage, page, joinPositionCache);
+        getJoinPositions(lookupSource, positions, probePage, page, joinPositionCache, hasFilter);
 
         return joinPositionCache;
+    }
+
+    private static void getJoinPositions(LookupSource lookupSource, int[] positions, Page probePage, Page page, long[] joinPositionCache, boolean hasFilter)
+    {
+        // With a join filter the first join position may depend on probe columns other than the join keys
+        boolean[] repeats = hasFilter ? null : ProbeKeyRuns.findRepeats(positions, probePage);
+        if (repeats == null) {
+            lookupSource.getJoinPosition(positions, probePage, page, joinPositionCache);
+            return;
+        }
+        // Probe the hash table only for the first position of every run of equal keys
+        lookupSource.getJoinPosition(ProbeKeyRuns.firstPositions(positions, repeats), probePage, page, joinPositionCache);
+        ProbeKeyRuns.fillRepeats(positions, repeats, joinPositionCache);
     }
 
     private static int getIsNull(Block[] nullableBlocks, int nullableBlocksCount, int positionCount, boolean[] isNull)
