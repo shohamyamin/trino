@@ -65,6 +65,59 @@ public class TestMergeCrossJoinedGlobalAggregations
     }
 
     @Test
+    public void testMergeSubqueriesOverJoins()
+    {
+        // joins of the same tables that differ in the filter of one table
+        assertTableScans(
+                """
+                SELECT
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey JOIN customer c ON o.custkey = c.custkey
+                        WHERE c.mktsegment = 'BUILDING' AND o.orderdate < DATE '1994-01-01'),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey JOIN customer c ON o.custkey = c.custkey
+                        WHERE c.mktsegment = 'BUILDING' AND o.orderdate >= DATE '1994-01-01' AND o.orderdate < DATE '1996-01-01'),
+                    (SELECT sum(l.extendedprice) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey JOIN customer c ON o.custkey = c.custkey
+                        WHERE c.mktsegment = 'BUILDING' AND o.orderdate >= DATE '1996-01-01')
+                """,
+                3,
+                9);
+
+        // the first and third subquery differ in the filter of the orders scan, the second joins another table
+        assertTableScans(
+                """
+                SELECT
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderdate < DATE '1994-01-01'),
+                    (SELECT count(*) FROM lineitem l JOIN supplier s ON l.suppkey = s.suppkey WHERE s.nationkey = 3),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderdate >= DATE '1996-01-01')
+                """,
+                4,
+                6);
+    }
+
+    @Test
+    public void testDoesNotMergeJoinsWithDifferentFiltersOnSeveralTables()
+    {
+        // merging would produce the rows of the cross product of the filters of both tables
+        assertTableScans(
+                """
+                SELECT
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderdate < DATE '1994-01-01' AND l.quantity < 10),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderdate >= DATE '1994-01-01' AND l.quantity >= 10)
+                """,
+                4,
+                4);
+
+        // different join keys
+        assertTableScans(
+                """
+                SELECT
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey WHERE o.orderdate < DATE '1994-01-01'),
+                    (SELECT count(*) FROM lineitem l JOIN orders o ON l.suppkey = o.custkey WHERE o.orderdate >= DATE '1994-01-01')
+                """,
+                4,
+                4);
+    }
+
+    @Test
     public void testDoesNotMergeGroupedAggregations()
     {
         assertTableScans(
