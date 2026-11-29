@@ -107,7 +107,7 @@ public class IcebergConfig
     private Duration materializedViewRefreshSnapshotRetentionPeriod = new Duration(4, HOURS);
     private boolean metadataCacheEnabled = true;
     private boolean objectStoreLayoutEnabled;
-    private int metadataParallelism = 8;
+    private int metadataParallelism = 32;
     private boolean metadataVirtualThreadsEnabled = true;
     private boolean bucketExecutionEnabled = true;
     private ParquetFooterCacheType parquetFooterCacheType = NONE;
