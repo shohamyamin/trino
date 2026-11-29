@@ -52,11 +52,45 @@ public class TestPagesInputStreamFactory
         assertThat(stream.closed()).isTrue();
     }
 
+    @Test
+    public void testWritesEachPageWithSingleCall()
+            throws IOException
+    {
+        byte[] largePage = new byte[100_000];
+        for (int i = 0; i < largePage.length; i++) {
+            largePage[i] = (byte) i;
+        }
+        List<Slice> pages = ImmutableList.of(
+                Slices.wrappedBuffer(largePage, 7, 90_000),
+                Slices.wrappedBuffer(largePage));
+
+        TestingOutputStream stream = new TestingOutputStream();
+        new PagesInputStreamFactory(new FeaturesConfig()).write(stream, pages);
+
+        DynamicSliceOutput expected = new DynamicSliceOutput(64);
+        expected.writeInt(SERIALIZED_PAGES_MAGIC);
+        expected.writeLong(calculateChecksum(pages));
+        expected.writeInt(pages.size());
+        pages.forEach(expected::writeBytes);
+
+        assertThat(stream.toByteArray()).isEqualTo(expected.slice().getBytes());
+        // one write for the response header and one for each page
+        assertThat(stream.writeCount()).isEqualTo(1 + pages.size());
+    }
+
     private static class TestingOutputStream
             extends ByteArrayOutputStream
     {
         private int flushCount;
+        private int writeCount;
         private boolean closed;
+
+        @Override
+        public synchronized void write(byte[] bytes, int offset, int length)
+        {
+            writeCount++;
+            super.write(bytes, offset, length);
+        }
 
         @Override
         public void flush()
@@ -73,6 +107,11 @@ public class TestPagesInputStreamFactory
         public int flushCount()
         {
             return flushCount;
+        }
+
+        public int writeCount()
+        {
+            return writeCount;
         }
 
         public boolean closed()

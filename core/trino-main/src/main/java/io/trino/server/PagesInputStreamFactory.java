@@ -53,7 +53,10 @@ public class PagesInputStreamFactory
             header.flush();
 
             for (Slice page : serializedPages) {
-                page.getInput().transferTo(stream);
+                // Write each page with a single call. InputStream.transferTo would split it into
+                // 16 kB writes, and Jetty sends each write that does not fit its aggregation
+                // buffer as a separate blocking write (an HTTP/2 frame and a socket write each).
+                stream.write(page.byteArray(), page.byteArrayOffset(), page.length());
             }
         }
         catch (IOException | UncheckedIOException e) {
