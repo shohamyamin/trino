@@ -45,6 +45,7 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createInSetDynamicFilterEvaluator;
+import static java.util.Comparator.comparingInt;
 import static java.util.Objects.requireNonNull;
 
 public final class DynamicPageFilter
@@ -128,8 +129,14 @@ public final class DynamicPageFilter
         CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
         // We translate each conjunct into separate FilterEvaluator to make it easy to profile selectivity
         // of dynamic filter per column and drop them if they're ineffective
-        List<Supplier<FilterEvaluator>> subExpressionEvaluators = currentPredicate.getDomains().orElseThrow()
+        // Evaluate the cheapest domains first: a domain with few ranges is cheap to test and its survivors
+        // reduce the positions the larger domains (big hash sets, cache misses) have to check. Without
+        // this the order depends on the order the filters were collected, i.e. on the order of the scan columns.
+        List<Map.Entry<ColumnHandle, Domain>> orderedDomains = currentPredicate.getDomains().orElseThrow()
                 .entrySet().stream()
+                .sorted(comparingInt(entry -> getRangeCount(entry.getValue())))
+                .collect(toImmutableList());
+        List<Supplier<FilterEvaluator>> subExpressionEvaluators = orderedDomains.stream()
                 .map(entry -> {
                     Symbol symbol = columnHandles.get(entry.getKey());
                     Domain domain = collapseConsecutiveValues(entry.getValue());
@@ -152,6 +159,14 @@ public final class DynamicPageFilter
             }
             return new DynamicFilterEvaluator(filterEvaluators, selectivityThreshold);
         };
+    }
+
+    private static int getRangeCount(Domain domain)
+    {
+        if (domain.getValues() instanceof SortedRangeSet values) {
+            return values.getRangeCount();
+        }
+        return Integer.MAX_VALUE;
     }
 
     // Builds the filter from the values of a discrete set of non-null values, which is what an equi-join produces
