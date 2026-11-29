@@ -87,6 +87,7 @@ public final class FlatHash
     private int nextGroupId;
     private int maxFill;
     private long prefetchSink;
+    private int[] prefetchCandidates = new int[0];
 
     public FlatHash(FlatHashStrategy flatHashStrategy, boolean cacheHashValue, int expectedSize, UpdateMemory checkMemoryReservation)
     {
@@ -146,6 +147,7 @@ public final class FlatHash
                 sizeOf(control),
                 sizeOf(groupIdsByHash),
                 sizeOf(fixedSizeRecords),
+                sizeOf(prefetchCandidates),
                 variableWidthData == null ? 0 : variableWidthData.getRetainedSizeBytes());
     }
 
@@ -272,6 +274,12 @@ public final class FlatHash
         if (capacity < PREFETCH_MIN_CAPACITY) {
             return;
         }
+        prefetchSlots(hashes, batchSize);
+        prefetchRecords(hashes, batchSize);
+    }
+
+    private void prefetchSlots(long[] hashes, int batchSize)
+    {
         byte[] control = this.control;
         int[] groupIdsByHash = this.groupIdsByHash;
         int loaded = 0;
@@ -280,6 +288,49 @@ public final class FlatHash
             loaded += control[bucket] + groupIdsByHash[bucket];
         }
         // store the loaded values so that the loads are not eliminated
+        prefetchSink += loaded;
+    }
+
+    /**
+     * Loads the record of the first group whose hash prefix matches each hash, and its variable
+     * width data. This must follow {@link #prefetchSlots}, so that the control bytes and group ids
+     * read here are already in the cache, and the record loads of the batch are again independent.
+     */
+    private void prefetchRecords(long[] hashes, int batchSize)
+    {
+        int[] candidates = prefetchCandidates;
+        if (candidates.length < batchSize) {
+            candidates = new int[batchSize];
+            prefetchCandidates = candidates;
+        }
+        byte[] control = this.control;
+        int[] groupIdsByHash = this.groupIdsByHash;
+        int loaded = 0;
+        for (int i = 0; i < batchSize; i++) {
+            long hash = hashes[i];
+            int bucket = bucket((int) (hash >> 7));
+            long controlMatches = match((long) LONG_HANDLE.get(control, bucket), repeat((byte) ((hash & 0x7F) | 0x80)));
+            int groupId = -1;
+            if (controlMatches != 0) {
+                groupId = groupIdsByHash[bucket(bucket + (Long.numberOfTrailingZeros(controlMatches) >>> 3))];
+                loaded += getFixedSizeRecords(groupId)[getFixedRecordOffset(groupId)];
+            }
+            candidates[i] = groupId;
+        }
+        if (variableWidthData != null) {
+            for (int i = 0; i < batchSize; i++) {
+                int groupId = candidates[i];
+                if (groupId >= 0) {
+                    byte[] fixedSizeRecords = getFixedSizeRecords(groupId);
+                    int pointerOffset = getFixedRecordOffset(groupId) + variableWidthOffset;
+                    byte[] variableWidthChunk = variableWidthData.getChunk(fixedSizeRecords, pointerOffset);
+                    int variableWidthChunkOffset = getChunkOffset(fixedSizeRecords, pointerOffset);
+                    if (variableWidthChunkOffset < variableWidthChunk.length) {
+                        loaded += variableWidthChunk[variableWidthChunkOffset];
+                    }
+                }
+            }
+        }
         prefetchSink += loaded;
     }
 
@@ -453,7 +504,7 @@ public final class FlatHash
                 for (int i = 0; i < batchSize; i++) {
                     hashes[i] = hashPosition(batchStart + i);
                 }
-                prefetch(hashes, batchSize);
+                prefetchSlots(hashes, batchSize);
                 for (int i = 0; i < batchSize; i++) {
                     insertDistinct(batchStart + i, hashes[i]);
                 }
