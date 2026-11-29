@@ -61,6 +61,11 @@ The following table lists the configuration properties for the OPA access contro
 * - `opa.allow-permission-management-operations`
   - Configure if permission management operations are allowed. Find more details in
     [](opa-permission-management). Defaults to `false`.
+* - `opa.max-parallel-requests`
+  - Maximum number of requests sent to OPA at the same time by one filtering
+    or column masking call that sends one request per item, for example when
+    filtering the columns of `information_schema.columns` without batch mode.
+    Further requests wait until one of them completes. Defaults to `32`.
 * - `opa.http-client.*`
   - Optional HTTP client configurations for the connection from Trino to OPA,
     for example `opa.http-client.http-proxy` for configuring the HTTP proxy.

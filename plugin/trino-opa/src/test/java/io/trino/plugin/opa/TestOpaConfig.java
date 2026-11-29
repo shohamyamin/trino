@@ -40,7 +40,8 @@ final class TestOpaConfig
                 .setLogResponses(false)
                 .setAllowPermissionManagementOperations(false)
                 .setAdditionalContextFile(null)
-                .setExtraCredentialsKeys(ImmutableSet.of()));
+                .setExtraCredentialsKeys(ImmutableSet.of())
+                .setMaxParallelRequests(32));
     }
 
     @Test
@@ -57,6 +58,7 @@ final class TestOpaConfig
                 .put("opa.allow-permission-management-operations", "true")
                 .put("opa.context-file", "src/test/resources/additional-context.properties")
                 .put("opa.identity.extra-credentials-keys", "ai-service,ai-scope")
+                .put("opa.max-parallel-requests", "7")
                 .buildOrThrow();
 
         OpaConfig expected = new OpaConfig()
@@ -69,7 +71,8 @@ final class TestOpaConfig
                 .setLogResponses(true)
                 .setAllowPermissionManagementOperations(true)
                 .setAdditionalContextFile(Path.of("src/test/resources/additional-context.properties"))
-                .setExtraCredentialsKeys(ImmutableSet.of("ai-service", "ai-scope"));
+                .setExtraCredentialsKeys(ImmutableSet.of("ai-service", "ai-scope"))
+                .setMaxParallelRequests(7);
 
         assertFullMapping(properties, expected);
     }
