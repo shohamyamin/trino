@@ -35,6 +35,7 @@ import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.UuidType;
 import io.trino.spi.type.VarbinaryType;
@@ -77,13 +78,18 @@ import static io.trino.parquet.reader.ColumnReaderFactory.isDecimalRescaled;
 import static io.trino.plugin.base.type.TrinoTimestampEncoderFactory.createTimestampEncoder;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.LongTimestampWithTimeZone.fromEpochMillisAndFraction;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static java.lang.Float.floatToRawIntBits;
@@ -509,6 +515,39 @@ public class TupleDomainParquetPredicate
                 }
                 return Domain.create(rangesBuilder.build(), hasNullValue);
             }
+        }
+
+        if (type instanceof TimestampWithTimeZoneType timestampWithTimeZoneType
+                && column.getPrimitiveType().getPrimitiveTypeName().equals(INT64)
+                && column.getPrimitiveType().getLogicalTypeAnnotation() instanceof TimestampLogicalTypeAnnotation timestampTypeAnnotation
+                && timestampTypeAnnotation.getUnit() != null) {
+            // Values are read as instants in UTC. Rounding to a lower precision is monotonic, so the
+            // statistics bound the rows when the bounds are not rounded below the rows, which is why
+            // the upper bound of a short timestamp gets one more millisecond
+            int unitPrecision = switch (timestampTypeAnnotation.getUnit()) {
+                case MILLIS -> 3;
+                case MICROS -> 6;
+                case NANOS -> 9;
+            };
+            if (!timestampWithTimeZoneType.isShort() && unitPrecision > timestampWithTimeZoneType.getPrecision()) {
+                return Domain.create(ValueSet.all(type), hasNullValue);
+            }
+            SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
+            for (int i = 0; i < minimums.size(); i++) {
+                DecodedTimestamp min = decodeInt64Timestamp((long) minimums.get(i), timestampTypeAnnotation.getUnit());
+                DecodedTimestamp max = decodeInt64Timestamp((long) maximums.get(i), timestampTypeAnnotation.getUnit());
+                long minMillis = min.epochSeconds() * MILLISECONDS_PER_SECOND + min.nanosOfSecond() / NANOSECONDS_PER_MILLISECOND;
+                long maxMillis = max.epochSeconds() * MILLISECONDS_PER_SECOND + max.nanosOfSecond() / NANOSECONDS_PER_MILLISECOND;
+                if (timestampWithTimeZoneType.isShort()) {
+                    rangesBuilder.addRangeInclusive(packDateTimeWithZone(minMillis, UTC_KEY), packDateTimeWithZone(maxMillis + 1, UTC_KEY));
+                }
+                else {
+                    rangesBuilder.addRangeInclusive(
+                            fromEpochMillisAndFraction(minMillis, (min.nanosOfSecond() % NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND, UTC_KEY),
+                            fromEpochMillisAndFraction(maxMillis, (max.nanosOfSecond() % NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND, UTC_KEY));
+                }
+            }
+            return Domain.create(rangesBuilder.build(), hasNullValue);
         }
 
         return Domain.create(ValueSet.all(type), hasNullValue);
