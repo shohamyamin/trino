@@ -16,6 +16,7 @@ package io.trino.parquet.reader;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.compress.v3.snappy.SnappyCompressor;
+import io.airlift.compress.v3.zstd.ZstdCompressor;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.parquet.DataPage;
@@ -52,20 +53,24 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.stream.Stream;
+import java.util.zip.GZIPOutputStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.parquet.reader.TestPageReader.DataPageType.V1;
 import static io.trino.parquet.reader.TestPageReader.DataPageType.V2;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.column.Encoding.PLAIN;
+import static org.apache.parquet.format.CompressionCodec.GZIP;
 import static org.apache.parquet.format.CompressionCodec.SNAPPY;
 import static org.apache.parquet.format.CompressionCodec.UNCOMPRESSED;
+import static org.apache.parquet.format.CompressionCodec.ZSTD;
 import static org.apache.parquet.format.PageType.DATA_PAGE_V2;
 import static org.apache.parquet.format.PageType.DICTIONARY_PAGE;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
@@ -317,6 +322,68 @@ public class TestPageReader
     }
 
     @ParameterizedTest
+    @MethodSource("reusedBufferParameters")
+    public void testReusedDataPageBuffer(CompressionCodec compressionCodec, DataPageType dataPageType)
+            throws Exception
+    {
+        // V2 pages keep the first two bytes (levels) uncompressed
+        byte[][] dataPages = {{1, 2, 3, 4, 5}, {6, 7, 8}, {9, 10, 11, 12, 13, 14, 15}, {16, 17, 18, 19, 20, 21}};
+        byte[] dictionaryPage = {4, 5, 6};
+        byte[] compressedDictionaryPage = TestPageReader.compress(compressionCodec, dictionaryPage, 0, dictionaryPage.length);
+        PageHeader dictionaryPageHeader = new PageHeader(DICTIONARY_PAGE, dictionaryPage.length, compressedDictionaryPage.length);
+        dictionaryPageHeader.setDictionary_page_header(new DictionaryPageHeader(3, Encoding.PLAIN));
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        Util.writePageHeader(dictionaryPageHeader, out);
+        out.write(compressedDictionaryPage);
+        for (byte[] dataPage : dataPages) {
+            byte[] compressedDataPage = dataPageType.compress(compressionCodec, dataPage);
+            PageHeader pageHeader = new PageHeader(dataPageType.pageType(), dataPage.length, compressedDataPage.length);
+            dataPageType.setDataPageHeader(pageHeader, 10);
+            Util.writePageHeader(pageHeader, out);
+            out.write(compressedDataPage);
+        }
+
+        PageReader pageReader = createPageReader(10 * dataPages.length, compressionCodec, true, ImmutableList.of(Slices.wrappedBuffer(out.toByteArray())));
+        pageReader.reuseDataPageBuffer();
+        DictionaryPage readDictionaryPage = pageReader.readDictionaryPage();
+        assertThat(readDictionaryPage.getSlice()).isEqualTo(Slices.wrappedBuffer(dictionaryPage));
+
+        byte[] previousBuffer = null;
+        int previousBufferSize = 0;
+        for (byte[] dataPage : dataPages) {
+            DataPage page = pageReader.readPage();
+            int dataOffset = dataPageType == V2 ? 2 : 0;
+            assertThat(page.getSlice()).isEqualTo(Slices.wrappedBuffer(dataPage).slice(dataOffset, dataPage.length - dataOffset));
+            byte[] buffer = page.getSlice().byteArray();
+            assertThat(buffer).isNotSameAs(readDictionaryPage.getSlice().byteArray());
+            // snappy decompresses into a buffer with 8 spare bytes
+            int requiredBufferSize = page.getSlice().length() + (compressionCodec == SNAPPY ? 8 : 0);
+            if (previousBuffer != null && previousBufferSize >= requiredBufferSize) {
+                assertThat(buffer).isSameAs(previousBuffer);
+            }
+            else if (previousBuffer != null) {
+                assertThat(buffer).isNotSameAs(previousBuffer);
+            }
+            previousBuffer = buffer;
+            previousBufferSize = buffer.length;
+            long levelBytes = dataPageType == V2 ? 2 : 0;
+            assertThat(pageReader.getRetainedPageBytes()).isEqualTo(buffer.length + levelBytes);
+        }
+        assertThat(pageReader.readPage()).isNull();
+        // the dictionary is still intact
+        assertThat(readDictionaryPage.getSlice()).isEqualTo(Slices.wrappedBuffer(dictionaryPage));
+        pageReader.close();
+        assertThat(pageReader.getRetainedPageBytes()).isZero();
+    }
+
+    public static Stream<Arguments> reusedBufferParameters()
+    {
+        return Stream.of(SNAPPY, ZSTD, GZIP)
+                .flatMap(codec -> Stream.of(Arguments.of(codec, V1), Arguments.of(codec, V2)));
+    }
+
+    @ParameterizedTest
     @MethodSource("pageParameters")
     public void dictionaryPage(CompressionCodec compressionCodec, DataPageType dataPageType)
             throws Exception
@@ -557,6 +624,22 @@ public class TestPageReader
             byte[] out = new byte[compressor.maxCompressedLength(length)];
             int compressedSize = compressor.compress(bytes, offset, length, out, 0, out.length);
             return Arrays.copyOf(out, compressedSize);
+        }
+        if (compressionCodec == ZSTD) {
+            ZstdCompressor compressor = ZstdCompressor.create();
+            byte[] out = new byte[compressor.maxCompressedLength(length)];
+            int compressedSize = compressor.compress(bytes, offset, length, out, 0, out.length);
+            return Arrays.copyOf(out, compressedSize);
+        }
+        if (compressionCodec == GZIP) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (GZIPOutputStream gzip = new GZIPOutputStream(out)) {
+                gzip.write(bytes, offset, length);
+            }
+            catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return out.toByteArray();
         }
         throw new IllegalArgumentException("unsupported compression code " + compressionCodec);
     }

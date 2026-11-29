@@ -71,6 +71,10 @@ public final class PageReader
     private byte[] dataPageAad;
     @Nullable
     private byte[] dictionaryPageAad;
+    private boolean reuseDataPageBuffer;
+    // Output buffer of the last decompressed data page, reused for the next one when enabled
+    @Nullable
+    private byte[] dataPageBuffer;
 
     public static PageReader createPageReader(
             ParquetDataSourceId dataSourceId,
@@ -143,6 +147,18 @@ public final class PageReader
         return hasOnlyDictionaryEncodedPages;
     }
 
+    /**
+     * Decompress data pages into one buffer that is reused for every data page of this
+     * column chunk. The data of a page returned by {@link #readPage()} is then only valid
+     * until the next call to {@link #readPage()}, so callers may enable this only when
+     * nothing retains page data (e.g. a decoder that copies all values out of the page).
+     * Dictionary pages always get their own buffer.
+     */
+    public void reuseDataPageBuffer()
+    {
+        reuseDataPageBuffer = true;
+    }
+
     public DataPage readPage()
     {
         if (!hasNext()) {
@@ -157,7 +173,7 @@ public final class PageReader
             }
             Slice slice = decryptSliceIfNeeded(compressedPage.getSlice(), dataPageAad);
             if (compressedPage instanceof DataPageV1 dataPageV1) {
-                PageData pageData = getPageData(slice, dataPageV1.getUncompressedSize(), arePagesCompressed());
+                PageData pageData = getDataPageData(slice, dataPageV1.getUncompressedSize(), arePagesCompressed());
                 DataPage page = new DataPageV1(
                         pageData.data(),
                         dataPageV1.getValueCount(),
@@ -177,7 +193,7 @@ public final class PageReader
             int uncompressedDataSize = dataPageV2.getUncompressedSize()
                     - dataPageV2.getDefinitionLevels().length()
                     - dataPageV2.getRepetitionLevels().length();
-            PageData pageData = getPageData(slice, uncompressedDataSize, dataPageV2.isCompressed());
+            PageData pageData = getDataPageData(slice, uncompressedDataSize, dataPageV2.isCompressed());
             Slice repetitionLevels = copySlice(dataPageV2.getRepetitionLevels());
             Slice definitionLevels = copySlice(dataPageV2.getDefinitionLevels());
             DataPage page = new DataPageV2(
@@ -291,7 +307,7 @@ public final class PageReader
 
     public long getRetainedPageBytes()
     {
-        return bufferedPageRetainedBytes + currentPageRetainedBytes;
+        return bufferedPageRetainedBytes + currentPageRetainedBytes + (dataPageBuffer == null ? 0 : dataPageBuffer.length);
     }
 
     @VisibleForTesting
@@ -338,6 +354,7 @@ public final class PageReader
         bufferedPages.clear();
         bufferedPageBytes = 0;
         bufferedPageRetainedBytes = 0;
+        dataPageBuffer = null;
     }
 
     private void replaceCurrentPage(Page page, long retainedBytes, boolean owned)
@@ -394,6 +411,21 @@ public final class PageReader
     private static Slice copySlice(Slice slice)
     {
         return wrappedBuffer(slice.getBytes());
+    }
+
+    private PageData getDataPageData(Slice data, int uncompressedSize, boolean compressed)
+            throws IOException
+    {
+        if (!reuseDataPageBuffer || !compressed || !arePagesCompressed()) {
+            return getPageData(data, uncompressedSize, compressed);
+        }
+        Slice uncompressed = decompress(dataSourceId, codec, data, uncompressedSize, dataPageBuffer);
+        if (uncompressed.length() == 0) {
+            return new PageData(uncompressed, 0, true);
+        }
+        // the buffer is accounted for in getRetainedPageBytes
+        dataPageBuffer = uncompressed.byteArray();
+        return new PageData(uncompressed, 0, true);
     }
 
     private PageData getPageData(Slice data, int uncompressedSize, boolean compressed)

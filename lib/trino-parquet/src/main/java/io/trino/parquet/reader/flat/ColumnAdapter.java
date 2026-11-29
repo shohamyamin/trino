@@ -35,6 +35,15 @@ public interface ColumnAdapter<BufferType>
 
     BufferType createBuffer(int size);
 
+    /**
+     * Whether buffers or blocks of this adapter may reference the data of the Parquet page they
+     * were decoded from, instead of copying the values out of it.
+     */
+    default boolean retainsPageData()
+    {
+        return false;
+    }
+
     void copyValue(BufferType source, int sourceIndex, BufferType destination, int destinationIndex);
 
     void copyValues(BufferType source, int sourceIndex, BufferType destination, int destinationIndex, int length);

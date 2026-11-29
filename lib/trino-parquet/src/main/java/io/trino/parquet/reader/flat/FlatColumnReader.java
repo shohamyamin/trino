@@ -92,6 +92,10 @@ public class FlatColumnReader<BufferType>
     @Override
     public void setPageReader(PageReader pageReader, Optional<FilteredRowRanges> rowRanges)
     {
+        if (!columnAdapter.retainsPageData()) {
+            // Values are copied out of each page before the next page is read
+            pageReader.reuseDataPageBuffer();
+        }
         super.setPageReader(pageReader, rowRanges);
         updateMemoryUsage();
     }

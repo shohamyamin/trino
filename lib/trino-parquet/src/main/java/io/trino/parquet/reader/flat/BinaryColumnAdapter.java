@@ -41,6 +41,13 @@ public class BinaryColumnAdapter
     }
 
     @Override
+    public boolean retainsPageData()
+    {
+        // decoders add slices of the page to the buffer without copying them
+        return true;
+    }
+
+    @Override
     public BinaryBuffer createTemporaryBuffer(int currentOffset, int size, BinaryBuffer buffer)
     {
         return buffer.withTemporaryOffsets(currentOffset, size);
