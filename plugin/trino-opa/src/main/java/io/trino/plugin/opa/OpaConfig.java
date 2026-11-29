@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableSet;
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.validation.FileExists;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
 import java.net.URI;
@@ -37,6 +38,7 @@ public class OpaConfig
     private Optional<URI> opaBatchColumnMaskingUri = Optional.empty();
     private Optional<Path> additionalContextFile = Optional.empty();
     private Set<String> extraCredentialsKeys = ImmutableSet.of();
+    private int maxParallelRequests = 128;
 
     @NotNull
     public URI getOpaUri()
@@ -170,6 +172,20 @@ public class OpaConfig
     public OpaConfig setExtraCredentialsKeys(Set<String> extraCredentialsKeys)
     {
         this.extraCredentialsKeys = ImmutableSet.copyOf(extraCredentialsKeys);
+        return this;
+    }
+
+    @Min(1)
+    public int getMaxParallelRequests()
+    {
+        return maxParallelRequests;
+    }
+
+    @Config("opa.max-parallel-requests")
+    @ConfigDescription("Maximum number of requests to OPA in flight at the same time on this node")
+    public OpaConfig setMaxParallelRequests(int maxParallelRequests)
+    {
+        this.maxParallelRequests = maxParallelRequests;
         return this;
     }
 }
