@@ -34,7 +34,9 @@ import io.trino.spi.type.DecimalConversions;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.UuidType;
 import io.trino.spi.type.VarbinaryType;
@@ -77,17 +79,25 @@ import static io.trino.parquet.reader.ColumnReaderFactory.isDecimalRescaled;
 import static io.trino.plugin.base.type.TrinoTimestampEncoderFactory.createTimestampEncoder;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.LongTimestampWithTimeZone.fromEpochMillisAndFraction;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
+import static io.trino.spi.type.Timestamps.round;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Float.intBitsToFloat;
+import static java.lang.Math.multiplyExact;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
@@ -511,7 +521,66 @@ public class TupleDomainParquetPredicate
             }
         }
 
+        if (type instanceof TimestampWithTimeZoneType timestampWithTimeZoneType
+                && column.getPrimitiveType().getPrimitiveTypeName().equals(INT64)
+                && column.getPrimitiveType().getLogicalTypeAnnotation() instanceof TimestampLogicalTypeAnnotation timestampTypeAnnotation
+                && timestampTypeAnnotation.getUnit() != null) {
+            // Values are read as instants in UTC, rounded to the precision of the type. Rounding is
+            // monotonic, so the statistics rounded the same way bound the values of the rows.
+            int unitPrecision = switch (timestampTypeAnnotation.getUnit()) {
+                case MILLIS -> 3;
+                case MICROS -> 6;
+                case NANOS -> 9;
+            };
+            if (!timestampWithTimeZoneType.isShort() && unitPrecision > timestampWithTimeZoneType.getPrecision()) {
+                return Domain.create(ValueSet.all(type), hasNullValue);
+            }
+            SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
+            try {
+                for (int i = 0; i < minimums.size(); i++) {
+                    long minimum = (long) minimums.get(i);
+                    long maximum = (long) maximums.get(i);
+                    if (timestampWithTimeZoneType.isShort()) {
+                        int precision = timestampWithTimeZoneType.getPrecision();
+                        rangesBuilder.addRangeInclusive(
+                                packDateTimeWithZone(roundToEpochMillis(minimum, timestampTypeAnnotation.getUnit(), precision), UTC_KEY),
+                                packDateTimeWithZone(roundToEpochMillis(maximum, timestampTypeAnnotation.getUnit(), precision), UTC_KEY));
+                    }
+                    else {
+                        rangesBuilder.addRangeInclusive(
+                                toLongTimestampWithTimeZone(decodeInt64Timestamp(minimum, timestampTypeAnnotation.getUnit())),
+                                toLongTimestampWithTimeZone(decodeInt64Timestamp(maximum, timestampTypeAnnotation.getUnit())));
+                    }
+                }
+            }
+            catch (ArithmeticException | IllegalArgumentException _) {
+                // statistics beyond the range of the type
+                return Domain.create(ValueSet.all(type), hasNullValue);
+            }
+            return Domain.create(rangesBuilder.build(), hasNullValue);
+        }
+
         return Domain.create(ValueSet.all(type), hasNullValue);
+    }
+
+    /**
+     * Rounds an INT64 timestamp to the precision of a short timestamp with time zone, like the column readers do.
+     */
+    private static long roundToEpochMillis(long value, LogicalTypeAnnotation.TimeUnit unit, int precision)
+    {
+        return switch (unit) {
+            case MILLIS -> round(value, 3 - precision);
+            case MICROS -> round(value, 6 - precision) / MICROSECONDS_PER_MILLISECOND;
+            case NANOS -> round(value, 9 - precision) / NANOSECONDS_PER_MILLISECOND;
+        };
+    }
+
+    private static LongTimestampWithTimeZone toLongTimestampWithTimeZone(DecodedTimestamp timestamp)
+    {
+        return fromEpochMillisAndFraction(
+                multiplyExact(timestamp.epochSeconds(), MILLISECONDS_PER_SECOND) + timestamp.nanosOfSecond() / NANOSECONDS_PER_MILLISECOND,
+                (timestamp.nanosOfSecond() % NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND,
+                UTC_KEY);
     }
 
     private static long getShortDecimal(Object value, DecimalType columnType, ColumnDescriptor column)
