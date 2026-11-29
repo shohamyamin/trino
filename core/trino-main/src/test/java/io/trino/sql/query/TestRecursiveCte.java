@@ -420,4 +420,151 @@ public class TestRecursiveCte
                 """))
                 .matches("VALUES (1), (2), (11), (12)");
     }
+
+    @Test
+    public void testTreeWalk()
+    {
+        // several paths lead to node 4 and node 5: every path is a row
+        assertThat(assertions.query("WITH RECURSIVE " +
+                "          e(parent, child) AS (VALUES (1, 2), (1, 3), (2, 4), (3, 4), (4, 5))," +
+                "          t(node, depth) AS (" +
+                "          SELECT 1, 0" +
+                "          UNION ALL" +
+                "          SELECT e.child, t.depth + 1 FROM t JOIN e ON e.parent = t.node" +
+                "          )" +
+                "          SELECT node, depth, count(*) FROM t GROUP BY node, depth"))
+                .matches("VALUES (1, 0, BIGINT '1'), (2, 1, BIGINT '1'), (3, 1, BIGINT '1'), (4, 2, BIGINT '2'), (5, 3, BIGINT '2')");
+
+        assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
+                "          SELECT 1" +
+                "          UNION ALL" +
+                "          SELECT x FROM t CROSS JOIN UNNEST(ARRAY[n + 1, n + 2]) u(x) WHERE x < 5" +
+                "          )" +
+                "          SELECT * FROM t"))
+                .matches("VALUES 1, 2, 3, 3, 4, 4, 4");
+    }
+
+    @Test
+    public void testStepNotDistributiveOverUnion()
+    {
+        // the step reads a union of the previous level and a constant row
+        assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
+                "          SELECT 1" +
+                "          UNION ALL" +
+                "          SELECT n + 1 FROM ((TABLE t) UNION ALL (SELECT 10)) u(n) WHERE n < 3" +
+                "          )" +
+                "          SELECT * FROM t"))
+                .matches("VALUES 1, 2, 3");
+
+        // the step aggregates the previous level
+        assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
+                "          SELECT BIGINT '1'" +
+                "          UNION ALL" +
+                "          SELECT sum(n) * 2 FROM t HAVING sum(n) < 10" +
+                "          )" +
+                "          SELECT * FROM t"))
+                .matches("VALUES BIGINT '1', 2, 4, 8, 16");
+    }
+
+    @Test
+    public void testStepWithOperatorsOverWholeInput()
+    {
+        // LIMIT sees the whole previous level, not the levels before it
+        assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
+                "          SELECT * FROM (VALUES 1, 10)" +
+                "          UNION ALL" +
+                "          SELECT n + 1 FROM (SELECT n FROM t ORDER BY n LIMIT 1) WHERE n < 5" +
+                "          )" +
+                "          SELECT * FROM t"))
+                .matches("VALUES 1, 10, 2, 3, 4, 5");
+
+        // DISTINCT does not remove the rows of other levels
+        assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
+                "          SELECT * FROM (VALUES 1, 1)" +
+                "          UNION ALL" +
+                "          SELECT DISTINCT n + 1 FROM t WHERE n < 3" +
+                "          )" +
+                "          SELECT * FROM t"))
+                .matches("VALUES 1, 1, 2, 3");
+
+        // window function over the previous level
+        assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
+                "          SELECT * FROM (VALUES 1, 10)" +
+                "          UNION ALL" +
+                "          SELECT n + 1 FROM (SELECT n, row_number() OVER (ORDER BY n) AS rn FROM t) WHERE rn = 1 AND n < 5" +
+                "          )" +
+                "          SELECT * FROM t"))
+                .matches("VALUES 1, 10, 2, 3, 4, 5");
+    }
+
+    @Test
+    public void testNonDeterministicStep()
+    {
+        assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
+                "          SELECT 1" +
+                "          UNION ALL" +
+                "          SELECT n + 1 FROM t WHERE n < 3 AND random() < 2" +
+                "          )" +
+                "          SELECT * FROM t"))
+                .matches("VALUES 1, 2, 3");
+
+        assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
+                "          SELECT 1" +
+                "          UNION ALL" +
+                "          SELECT n + 1 FROM t JOIN (SELECT random() < 2 AS b) u ON b WHERE n < 3" +
+                "          )" +
+                "          SELECT * FROM t"))
+                .matches("VALUES 1, 2, 3");
+    }
+
+    @Test
+    public void testRecursionDepthBoundary()
+    {
+        String query = "WITH RECURSIVE t(n) AS (" +
+                "          SELECT 1" +
+                "          UNION ALL" +
+                "          SELECT n + 1 FROM t JOIN (VALUES 1) u(x) ON n >= x WHERE n < 3" +
+                "          )" +
+                "          SELECT * FROM t";
+
+        // the level after the last one is empty
+        Session enough = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(MAX_RECURSION_DEPTH, "2")
+                .build();
+        assertThat(assertions.query(enough, query))
+                .matches("VALUES 1, 2, 3");
+
+        // the level after the last one is not empty
+        Session notEnough = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(MAX_RECURSION_DEPTH, "1")
+                .build();
+        assertThat(assertions.query(notEnough, query))
+                .failure().hasMessage("Recursion depth limit exceeded (1). Use 'max_recursion_depth' session property to modify the limit.");
+
+        // same for a step that does not distribute over UNION ALL
+        String aggregation = "WITH RECURSIVE t(n) AS (" +
+                "          SELECT BIGINT '1'" +
+                "          UNION ALL" +
+                "          SELECT max(n) + 1 FROM t HAVING max(n) < 3" +
+                "          )" +
+                "          SELECT * FROM t";
+        assertThat(assertions.query(enough, aggregation))
+                .matches("VALUES BIGINT '1', 2, 3");
+        assertThat(assertions.query(notEnough, aggregation))
+                .failure().hasMessage("Recursion depth limit exceeded (1). Use 'max_recursion_depth' session property to modify the limit.");
+    }
+
+    @Test
+    public void testUnionDistinctWithJoin()
+    {
+        assertThat(assertions.query("WITH RECURSIVE " +
+                "          e(parent, child) AS (VALUES (1, 2), (1, 3), (2, 4), (3, 4))," +
+                "          t(node) AS (" +
+                "          SELECT 1" +
+                "          UNION" +
+                "          SELECT e.child FROM t JOIN e ON e.parent = t.node" +
+                "          )" +
+                "          SELECT * FROM t"))
+                .matches("VALUES 1, 2, 3, 4");
+    }
 }
