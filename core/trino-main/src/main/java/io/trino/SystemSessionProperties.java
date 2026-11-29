@@ -149,6 +149,7 @@ public final class SystemSessionProperties
     public static final String ENABLE_DYNAMIC_FILTERING = "enable_dynamic_filtering";
     public static final String ENABLE_DYNAMIC_ROW_FILTERING = "enable_dynamic_row_filtering";
     public static final String DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD = "dynamic_row_filtering_selectivity_threshold";
+    public static final String DYNAMIC_FILTERING_SELECTIVE_JOIN_BUILD_RATIO_THRESHOLD = "dynamic_filtering_selective_join_build_ratio_threshold";
     public static final String QUERY_MAX_MEMORY_PER_NODE = "query_max_memory_per_node";
     public static final String IGNORE_DOWNSTREAM_PREFERENCES = "ignore_downstream_preferences";
     public static final String FILTERING_SEMI_JOIN_TO_INNER = "rewrite_filtering_semi_join_to_inner_join";
@@ -732,6 +733,16 @@ public final class SystemSessionProperties
                         value -> {
                             if (value < 0 || value > 1) {
                                 throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be in the range [0, 1]: %s", DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, value));
+                            }
+                        },
+                        false),
+                doubleProperty(
+                        DYNAMIC_FILTERING_SELECTIVE_JOIN_BUILD_RATIO_THRESHOLD,
+                        "A join is selective when the estimated distinct build side keys are at most this fraction of the distinct probe side keys; its dynamic filters are collected with larger limits",
+                        dynamicFilterConfig.getSelectiveJoinBuildRatioThreshold(),
+                        value -> {
+                            if (value < 0 || value > 1) {
+                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be in the range [0, 1]: %s", DYNAMIC_FILTERING_SELECTIVE_JOIN_BUILD_RATIO_THRESHOLD, value));
                             }
                         },
                         false),
@@ -1726,6 +1737,11 @@ public final class SystemSessionProperties
     public static boolean isEnableDynamicRowFiltering(Session session)
     {
         return session.getSystemProperty(ENABLE_DYNAMIC_ROW_FILTERING, Boolean.class);
+    }
+
+    public static double getDynamicFilteringSelectiveJoinBuildRatioThreshold(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_SELECTIVE_JOIN_BUILD_RATIO_THRESHOLD, Double.class);
     }
 
     public static double getDynamicRowFilterSelectivityThreshold(Session session)

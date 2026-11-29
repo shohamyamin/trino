@@ -66,6 +66,7 @@ public class JoinNode
     private final Optional<DistributionType> distributionType;
     private final Optional<Boolean> spillable;
     private final Map<DynamicFilterId, Symbol> dynamicFilters;
+    private final boolean selectiveDynamicFilters;
 
     // stats and cost used for join reordering
     private final Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost;
@@ -88,9 +89,28 @@ public class JoinNode
             @JsonProperty("distributionType") Optional<DistributionType> distributionType,
             @JsonProperty("spillable") Optional<Boolean> spillable,
             @JsonProperty("dynamicFilters") Map<DynamicFilterId, Symbol> dynamicFilters,
-            @JsonProperty("reorderJoinStatsAndCost") Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost)
+            @JsonProperty("reorderJoinStatsAndCost") Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost,
+            @JsonProperty("selectiveDynamicFilters") boolean selectiveDynamicFilters)
     {
-        this(id, type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost, true);
+        this(id, type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost, selectiveDynamicFilters, true);
+    }
+
+    public JoinNode(
+            PlanNodeId id,
+            JoinType type,
+            PlanNode left,
+            PlanNode right,
+            List<EquiJoinClause> criteria,
+            List<Symbol> leftOutputSymbols,
+            List<Symbol> rightOutputSymbols,
+            boolean maySkipOutputDuplicates,
+            Optional<Expression> filter,
+            Optional<DistributionType> distributionType,
+            Optional<Boolean> spillable,
+            Map<DynamicFilterId, Symbol> dynamicFilters,
+            Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost)
+    {
+        this(id, type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost, false, true);
     }
 
     /**
@@ -116,6 +136,7 @@ public class JoinNode
             Optional<Boolean> spillable,
             Map<DynamicFilterId, Symbol> dynamicFilters,
             Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost,
+            boolean selectiveDynamicFilters,
             boolean validateSymbols)
     {
         super(id);
@@ -140,6 +161,7 @@ public class JoinNode
         this.distributionType = distributionType;
         this.spillable = spillable;
         this.dynamicFilters = ImmutableMap.copyOf(requireNonNull(dynamicFilters, "dynamicFilters is null"));
+        this.selectiveDynamicFilters = selectiveDynamicFilters;
         this.reorderJoinStatsAndCost = requireNonNull(reorderJoinStatsAndCost, "reorderJoinStatsAndCost is null");
         this.outputSymbols = ImmutableList.<Symbol>builder()
                 .addAll(this.leftOutputSymbols)
@@ -183,6 +205,7 @@ public class JoinNode
                 spillable,
                 ImmutableMap.of(), // dynamicFilters are invalid after flipping children
                 reorderJoinStatsAndCost,
+                false,
                 false);
     }
 
@@ -312,6 +335,16 @@ public class JoinNode
         return dynamicFilters;
     }
 
+    /**
+     * Whether the planner estimated that the dynamic filters of this join select a small fraction
+     * of the probe side, so that collecting them with the larger limits pays off.
+     */
+    @JsonProperty
+    public boolean isSelectiveDynamicFilters()
+    {
+        return selectiveDynamicFilters;
+    }
+
     @JsonProperty
     public Optional<PlanNodeStatsAndCostSummary> getReorderJoinStatsAndCost()
     {
@@ -328,32 +361,37 @@ public class JoinNode
     public PlanNode replaceChildren(List<PlanNode> newChildren)
     {
         checkArgument(newChildren.size() == 2, "expected newChildren to contain 2 nodes");
-        return new JoinNode(getId(), type, newChildren.get(0), newChildren.get(1), criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost);
+        return new JoinNode(getId(), type, newChildren.get(0), newChildren.get(1), criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost, selectiveDynamicFilters, true);
     }
 
     public JoinNode withDistributionType(DistributionType distributionType)
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, Optional.of(distributionType), spillable, dynamicFilters, reorderJoinStatsAndCost, false);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, Optional.of(distributionType), spillable, dynamicFilters, reorderJoinStatsAndCost, selectiveDynamicFilters, false);
     }
 
     public JoinNode withSpillable(boolean spillable)
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, Optional.of(spillable), dynamicFilters, reorderJoinStatsAndCost);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, Optional.of(spillable), dynamicFilters, reorderJoinStatsAndCost, selectiveDynamicFilters, true);
     }
 
     public JoinNode withMaySkipOutputDuplicates()
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, true, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, true, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost, selectiveDynamicFilters, true);
     }
 
     public JoinNode withReorderJoinStatsAndCost(PlanNodeStatsAndCostSummary statsAndCost)
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, Optional.of(statsAndCost), false);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, Optional.of(statsAndCost), selectiveDynamicFilters, false);
     }
 
     public JoinNode withoutDynamicFilters()
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, ImmutableMap.of(), reorderJoinStatsAndCost);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, ImmutableMap.of(), reorderJoinStatsAndCost, false, true);
+    }
+
+    public JoinNode withSelectiveDynamicFilters(boolean selectiveDynamicFilters)
+    {
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost, selectiveDynamicFilters, false);
     }
 
     public boolean isCrossJoin()

@@ -50,6 +50,7 @@ public final class JoinMatcher
     private final Optional<DistributionType> distributionType;
     private final Optional<Boolean> spillable;
     private final Optional<Boolean> maySkipOutputDuplicates;
+    private final Optional<Boolean> selectiveDynamicFilters;
     private final Map<DynamicFilterAlias, SymbolAlias> expectedDynamicFilters;
 
     JoinMatcher(
@@ -60,6 +61,7 @@ public final class JoinMatcher
             Optional<DistributionType> distributionType,
             Optional<Boolean> spillable,
             Optional<Boolean> maySkipOutputDuplicates,
+            Optional<Boolean> selectiveDynamicFilters,
             Map<DynamicFilterAlias, SymbolAlias> expectedDynamicFilters)
     {
         this.joinType = requireNonNull(joinType, "joinType is null");
@@ -72,6 +74,7 @@ public final class JoinMatcher
         this.distributionType = requireNonNull(distributionType, "distributionType is null");
         this.spillable = requireNonNull(spillable, "spillable is null");
         this.maySkipOutputDuplicates = requireNonNull(maySkipOutputDuplicates, "MaySkipOutputDuplicates is null");
+        this.selectiveDynamicFilters = requireNonNull(selectiveDynamicFilters, "selectiveDynamicFilters is null");
         this.expectedDynamicFilters = requireNonNull(expectedDynamicFilters, "expectedDynamicFilters is null");
     }
 
@@ -119,6 +122,10 @@ public final class JoinMatcher
         }
 
         if (maySkipOutputDuplicates.isPresent() && maySkipOutputDuplicates.get() != joinNode.isMaySkipOutputDuplicates()) {
+            return NO_MATCH;
+        }
+
+        if (selectiveDynamicFilters.isPresent() && selectiveDynamicFilters.get() != joinNode.isSelectiveDynamicFilters()) {
             return NO_MATCH;
         }
 
@@ -215,6 +222,7 @@ public final class JoinMatcher
         private Optional<DistributionType> distributionType = Optional.empty();
         private Optional<Boolean> expectedSpillable = Optional.empty();
         private Optional<Boolean> expectedMaySkipOutputDuplicates = Optional.empty();
+        private Optional<Boolean> expectedSelectiveDynamicFilters = Optional.empty();
         private PlanMatchPattern left;
         private PlanMatchPattern right;
         private Optional<Expression> filter = Optional.empty();
@@ -282,6 +290,14 @@ public final class JoinMatcher
         }
 
         @CanIgnoreReturnValue
+        public Builder selectiveDynamicFilters(boolean expectedSelectiveDynamicFilters)
+        {
+            this.expectedSelectiveDynamicFilters = Optional.of(expectedSelectiveDynamicFilters);
+
+            return this;
+        }
+
+        @CanIgnoreReturnValue
         public Builder left(PlanMatchPattern left)
         {
             this.left = left;
@@ -315,6 +331,7 @@ public final class JoinMatcher
                                     distributionType,
                                     expectedSpillable,
                                     expectedMaySkipOutputDuplicates,
+                                    expectedSelectiveDynamicFilters,
                                     dynamicFilters.buildOrThrow()));
         }
     }
