@@ -527,9 +527,29 @@ public class TestDynamicPageFilter
                 ImmutableMap.of(columnA, 0, columnB, 1, columnC, 2));
         for (TestingSourcePage inputPage : inputPages) {
             assertThat(filterPage(inputPage, filterEvaluator).size()).isEqualTo(0);
-            assertThat(inputPage.wasLoaded(0)).isTrue();
+            // the domains with the fewest ranges run first, columnA with its 8 values runs last and is not needed
+            assertThat(inputPage.wasLoaded(0)).isFalse();
             assertThat(inputPage.wasLoaded(1)).isTrue();
-            assertThat(inputPage.wasLoaded(2)).isFalse();
+            assertThat(inputPage.wasLoaded(2)).isTrue();
+        }
+    }
+
+    @Test
+    public void testSmallDomainsEvaluatedFirst()
+    {
+        ColumnHandle columnA = new TestingColumnHandle("columnA");
+        ColumnHandle columnB = new TestingColumnHandle("columnB");
+        List<TestingSourcePage> inputPages = generateInputPages(3, 2, 1024);
+        // columnA is listed first but has the larger set, columnB has a single range that selects nothing
+        FilterEvaluator filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(
+                        columnA, multipleValues(BIGINT, ImmutableList.of(1L, 5L, 15L, 35L, 50L, 85L, 95L, 105L)),
+                        columnB, getRangePredicate(5000, 6000))),
+                ImmutableMap.of(columnA, 0, columnB, 1));
+        for (TestingSourcePage inputPage : inputPages) {
+            assertThat(filterPage(inputPage, filterEvaluator).size()).isEqualTo(0);
+            assertThat(inputPage.wasLoaded(0)).isFalse();
+            assertThat(inputPage.wasLoaded(1)).isTrue();
         }
     }
 
