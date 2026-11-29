@@ -73,6 +73,12 @@ The following table lists the configuration properties for the OPA access contro
   - Optional comma-separated list of extra credential keys from the client
     connection to forward to OPA as `extraCredentials` in the identity context.
     Defaults to empty, so no extra credentials are forwarded.
+* - `opa.max-concurrent-requests`
+  - Maximum number of filtering and column masking requests that Trino sends to
+    OPA at the same time. Without batch mode, Trino sends one request per
+    object, for example per column when listing the columns of many tables.
+    Keep it below the request queue size of the HTTP client,
+    `opa.http-client.max-requests-queued-per-destination`. Defaults to `256`.
 :::
 
 ### Logging

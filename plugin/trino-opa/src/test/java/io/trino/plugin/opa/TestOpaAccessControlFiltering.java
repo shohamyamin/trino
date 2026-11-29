@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.plugin.opa.HttpClientUtils.InstrumentedHttpClient;
 import io.trino.plugin.opa.HttpClientUtils.MockResponse;
+import io.trino.plugin.opa.HttpClientUtils.RecordingHttpProcessor;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.function.SchemaFunctionName;
 import io.trino.spi.security.Identity;
@@ -28,9 +29,14 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.net.MediaType.JSON_UTF_8;
 import static io.trino.plugin.opa.RequestTestUtilities.assertStringRequestsEqual;
 import static io.trino.plugin.opa.RequestTestUtilities.buildValidatingRequestHandler;
 import static io.trino.plugin.opa.TestConstants.NO_ACCESS_RESPONSE;
@@ -43,6 +49,7 @@ import static io.trino.plugin.opa.TestHelpers.assertAccessControlMethodThrowsFor
 import static io.trino.plugin.opa.TestHelpers.createMockHttpClient;
 import static io.trino.plugin.opa.TestHelpers.createOpaAuthorizer;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static java.util.concurrent.Executors.newFixedThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestOpaAccessControlFiltering
@@ -281,6 +288,54 @@ final class TestOpaAccessControlFiltering
                         .put(tableOne, ImmutableSet.of("table_one_column_one", "table_one_column_two"))
                         .put(tableTwo, ImmutableSet.of("table_two_column_two"))
                         .buildOrThrow());
+    }
+
+    @Test
+    void testFilterColumnsBoundsConcurrentRequests()
+    {
+        int maxConcurrentRequests = 4;
+        Map<SchemaTableName, Set<String>> requestedColumns = IntStream.range(0, 50)
+                .boxed()
+                .collect(toImmutableMap(
+                        table -> SchemaTableName.schemaTableName("my_schema", "table_" + table),
+                        _ -> IntStream.range(0, 20)
+                                .mapToObj(column -> "column_" + column)
+                                .collect(toImmutableSet())));
+
+        AtomicInteger inFlight = new AtomicInteger();
+        AtomicInteger maxInFlight = new AtomicInteger();
+        Function<JsonNode, MockResponse> handler = buildHandler("/input/action/resource/table/columns/0", ImmutableSet.of("column_1", "column_2"));
+        Function<JsonNode, MockResponse> countingHandler = request -> {
+            maxInFlight.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
+            try {
+                Thread.sleep(1);
+                return handler.apply(request);
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            finally {
+                inFlight.decrementAndGet();
+            }
+        };
+        ExecutorService executor = newFixedThreadPool(16);
+        try {
+            InstrumentedHttpClient mockClient = new InstrumentedHttpClient(
+                    new RecordingHttpProcessor(OPA_SERVER_URI, "POST", JSON_UTF_8.toString(), countingHandler),
+                    executor);
+            OpaAccessControl authorizer = createOpaAuthorizer(simpleOpaConfig().setMaxConcurrentRequests(maxConcurrentRequests), mockClient);
+
+            Map<SchemaTableName, Set<String>> result = authorizer.filterColumns(TEST_SECURITY_CONTEXT, "my_catalog", requestedColumns);
+
+            assertThat(mockClient.getRequests()).hasSize(50 * 20);
+            assertThat(maxInFlight.get()).isBetween(1, maxConcurrentRequests);
+            assertThat(result).hasSize(50);
+            assertThat(result.values()).allSatisfy(columns -> assertThat(columns).containsExactlyInAnyOrder("column_1", "column_2"));
+        }
+        finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test

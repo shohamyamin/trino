@@ -44,6 +44,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Semaphore;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -51,6 +52,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.net.MediaType.JSON_UTF_8;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.JsonBodyGenerator.jsonBodyGenerator;
@@ -66,6 +68,9 @@ public class OpaHttpClient
     private final Executor executor;
     private final boolean logRequests;
     private final boolean logResponses;
+    // Bounds the requests in flight, so that filtering many objects without batching
+    // does not overflow the request queue of the HTTP client
+    private final Semaphore concurrentRequests;
     private static final Logger log = Logger.get(OpaHttpClient.class);
 
     @Inject
@@ -80,6 +85,7 @@ public class OpaHttpClient
         this.executor = requireNonNull(executor, "executor is null");
         this.logRequests = config.getLogRequests();
         this.logResponses = config.getLogResponses();
+        this.concurrentRequests = new Semaphore(config.getMaxConcurrentRequests());
     }
 
     public <T> FluentFuture<T> submitOpaRequest(OpaQueryInput input, URI uri, JsonCodec<T> deserializer)
@@ -212,10 +218,12 @@ public class OpaHttpClient
         if (items.isEmpty()) {
             return ImmutableList.of();
         }
-        List<FluentFuture<Optional<X>>> allFutures = items.stream()
-                .map(item -> submitOpaRequest(requestBuilder.apply(item), uri, deserializer)
-                        .transform(result -> parser.apply(item, result), executor))
-                .collect(toImmutableList());
+        ImmutableList.Builder<FluentFuture<Optional<X>>> futures = ImmutableList.builderWithExpectedSize(items.size());
+        for (T item : items) {
+            futures.add(submitBoundedOpaRequest(requestBuilder.apply(item), uri, deserializer)
+                    .transform(result -> parser.apply(item, result), executor));
+        }
+        List<FluentFuture<Optional<X>>> allFutures = futures.build();
         return consumeOpaResponse(
                 Futures.whenAllComplete(allFutures).call(
                         () -> allFutures.stream()
@@ -224,5 +232,26 @@ public class OpaHttpClient
                                 .map(Optional::get)
                                 .collect(toImmutableList()),
                         executor));
+    }
+
+    private <T> FluentFuture<T> submitBoundedOpaRequest(OpaQueryInput input, URI uri, JsonCodec<T> deserializer)
+    {
+        try {
+            concurrentRequests.acquire();
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
+        FluentFuture<T> future;
+        try {
+            future = submitOpaRequest(input, uri, deserializer);
+        }
+        catch (RuntimeException e) {
+            concurrentRequests.release();
+            throw e;
+        }
+        future.addListener(concurrentRequests::release, directExecutor());
+        return future;
     }
 }
