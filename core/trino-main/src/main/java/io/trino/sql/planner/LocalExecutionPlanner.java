@@ -439,6 +439,7 @@ public class LocalExecutionPlanner
     private final FlatHashStrategyCompiler hashStrategyCompiler;
     private final OrderingCompiler orderingCompiler;
     private final int maxDistinctValuesPerDriver;
+    private final int selectiveJoinLimitMultiplier;
     private final int partitionedMaxDistinctValuesPerDriver;
     private final DataSize maxSizePerDriver;
     private final DataSize partitionedMaxSizePerDriver;
@@ -520,6 +521,7 @@ public class LocalExecutionPlanner
         this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
         this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
+        this.selectiveJoinLimitMultiplier = dynamicFilterConfig.getSelectiveJoinLimitMultiplier();
         this.maxSizePerDriver = dynamicFilterConfig.getMaxSizePerDriver();
         this.partitionedMaxSizePerDriver = dynamicFilterConfig.getPartitionedMaxSizePerDriver();
         this.rangeRowLimitPerDriver = dynamicFilterConfig.getRangeRowLimitPerDriver();
@@ -3139,15 +3141,16 @@ public class LocalExecutionPlanner
                     })
                     .collect(toImmutableList());
             int taskConcurrency = getTaskConcurrency(session);
+            int limitMultiplier = node instanceof JoinNode join && join.isSelectiveDynamicFilters() ? selectiveJoinLimitMultiplier : 1;
             return new PhysicalOperation(
                     new DynamicFilterSourceOperatorFactory(
                             operatorId,
                             node.getId(),
                             dynamicFilter,
                             filterBuildChannels,
-                            multipleIf(getDynamicFilteringMaxDistinctValuesPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringMaxSizePerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringRangeRowLimitPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
+                            multipleIf(getDynamicFilteringMaxDistinctValuesPerDriver(partitioned), taskConcurrency, isBuildSideSingle) * limitMultiplier,
+                            multipleIf(multipleIf(getDynamicFilteringMaxSizePerDriver(partitioned), taskConcurrency, isBuildSideSingle), limitMultiplier, true),
+                            multipleIf(getDynamicFilteringRangeRowLimitPerDriver(partitioned), taskConcurrency, isBuildSideSingle) * limitMultiplier,
                             typeOperators),
                     buildSource.getLayout(),
                     buildSource);
@@ -3192,7 +3195,7 @@ public class LocalExecutionPlanner
                     buildSource.getTypes(),
                     collectedDynamicFilters,
                     collectors.build(),
-                    getDynamicFilteringMaxSizePerOperator(partitioned));
+                    multipleIf(getDynamicFilteringMaxSizePerOperator(partitioned), selectiveJoinLimitMultiplier, node.isSelectiveDynamicFilters()));
 
             return Optional.of(filterConsumer);
         }

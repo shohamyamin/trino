@@ -226,6 +226,17 @@ especially when a range of values is selected from the build side of the join.
 The limits for min-max filters collection are defined by the properties
 based on `range-row-limit-per-driver`.
 
+The limits above are multiplied by `dynamic-filtering.selective-join-limit-multiplier`
+(default `10`) for joins that the optimizer estimates to be selective: the number of
+distinct join key values on the build side is at most the fraction
+`dynamic-filtering.selective-join-build-ratio-threshold` (default `0.5`, session property
+`dynamic_filtering_selective_join_build_ratio_threshold`) of the distinct join key values
+on the probe side. A large set of build side keys that removes most of the probe side pays
+for its collection, while a large set collected from a build side that covers most of the
+probe keys only adds work to the table scan. Joins without these estimates keep the
+default limits. Set the multiplier to `1` or the threshold to `0` to disable this.
+The limit of `dynamic-filtering.max-size-per-filter` is not multiplied.
+
 ## Dimension tables layout
 
 Dynamic filtering works best for dimension tables where

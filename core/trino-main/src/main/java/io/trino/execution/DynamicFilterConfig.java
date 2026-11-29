@@ -84,6 +84,13 @@ public class DynamicFilterConfig
     private DataSize partitionedMaxSizePerOperator = DataSize.of(5, MEGABYTE);
     private DataSize maxSizePerFilter = DataSize.of(10, MEGABYTE);
 
+    /*
+     * Joins whose build side is estimated to keep only a small fraction of the probe side keys collect
+     * their dynamic filters with the limits above multiplied by this factor.
+     */
+    private int selectiveJoinLimitMultiplier = 10;
+    private double selectiveJoinBuildRatioThreshold = 0.5;
+
     public boolean isEnableDynamicFiltering()
     {
         return enableDynamicFiltering;
@@ -246,6 +253,35 @@ public class DynamicFilterConfig
     public DynamicFilterConfig setMaxSizePerFilter(DataSize maxSizePerFilter)
     {
         this.maxSizePerFilter = maxSizePerFilter;
+        return this;
+    }
+
+    @Min(1)
+    public int getSelectiveJoinLimitMultiplier()
+    {
+        return selectiveJoinLimitMultiplier;
+    }
+
+    @Config("dynamic-filtering.selective-join-limit-multiplier")
+    @ConfigDescription("Factor applied to the per-driver and per-operator collection limits of dynamic filters of joins that are estimated to be selective")
+    public DynamicFilterConfig setSelectiveJoinLimitMultiplier(int selectiveJoinLimitMultiplier)
+    {
+        this.selectiveJoinLimitMultiplier = selectiveJoinLimitMultiplier;
+        return this;
+    }
+
+    @DecimalMin("0.0")
+    @DecimalMax("1.0")
+    public double getSelectiveJoinBuildRatioThreshold()
+    {
+        return selectiveJoinBuildRatioThreshold;
+    }
+
+    @Config("dynamic-filtering.selective-join-build-ratio-threshold")
+    @ConfigDescription("A join is selective when the estimated number of distinct build side keys is at most this fraction of the distinct probe side keys")
+    public DynamicFilterConfig setSelectiveJoinBuildRatioThreshold(double selectiveJoinBuildRatioThreshold)
+    {
+        this.selectiveJoinBuildRatioThreshold = selectiveJoinBuildRatioThreshold;
         return this;
     }
 }
