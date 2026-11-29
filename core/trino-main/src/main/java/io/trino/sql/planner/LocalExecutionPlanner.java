@@ -318,6 +318,8 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Range.closedOpen;
 import static com.google.common.collect.Sets.difference;
+import static com.google.common.math.LongMath.saturatedMultiply;
+import static com.google.common.primitives.Ints.saturatedCast;
 import static io.trino.SystemSessionProperties.getAdaptivePartialAggregationUniqueRowsRatioThreshold;
 import static io.trino.SystemSessionProperties.getAggregationOperatorUnspillMemoryLimit;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -439,6 +441,7 @@ public class LocalExecutionPlanner
     private final FlatHashStrategyCompiler hashStrategyCompiler;
     private final OrderingCompiler orderingCompiler;
     private final int maxDistinctValuesPerDriver;
+    private final int selectiveJoinLimitMultiplier;
     private final int partitionedMaxDistinctValuesPerDriver;
     private final DataSize maxSizePerDriver;
     private final DataSize partitionedMaxSizePerDriver;
@@ -520,6 +523,7 @@ public class LocalExecutionPlanner
         this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
         this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
+        this.selectiveJoinLimitMultiplier = dynamicFilterConfig.getSelectiveJoinLimitMultiplier();
         this.maxSizePerDriver = dynamicFilterConfig.getMaxSizePerDriver();
         this.partitionedMaxSizePerDriver = dynamicFilterConfig.getPartitionedMaxSizePerDriver();
         this.rangeRowLimitPerDriver = dynamicFilterConfig.getRangeRowLimitPerDriver();
@@ -3140,15 +3144,16 @@ public class LocalExecutionPlanner
                     })
                     .collect(toImmutableList());
             int taskConcurrency = getTaskConcurrency(session);
+            boolean selective = node instanceof JoinNode join && join.isSelectiveDynamicFilters();
             return new PhysicalOperation(
                     new DynamicFilterSourceOperatorFactory(
                             operatorId,
                             node.getId(),
                             dynamicFilter,
                             filterBuildChannels,
-                            multipleIf(getDynamicFilteringMaxDistinctValuesPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringMaxSizePerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringRangeRowLimitPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
+                            multipleIf(multipleIf(getDynamicFilteringMaxDistinctValuesPerDriver(partitioned), taskConcurrency, isBuildSideSingle), selectiveJoinLimitMultiplier, selective),
+                            multipleIf(multipleIf(getDynamicFilteringMaxSizePerDriver(partitioned), taskConcurrency, isBuildSideSingle), selectiveJoinLimitMultiplier, selective),
+                            multipleIf(multipleIf(getDynamicFilteringRangeRowLimitPerDriver(partitioned), taskConcurrency, isBuildSideSingle), selectiveJoinLimitMultiplier, selective),
                             typeOperators),
                     buildSource.getLayout(),
                     buildSource);
@@ -3156,12 +3161,12 @@ public class LocalExecutionPlanner
 
         private int multipleIf(int value, int multiplier, boolean shouldMultiply)
         {
-            return shouldMultiply ? value * multiplier : value;
+            return shouldMultiply ? saturatedCast((long) value * multiplier) : value;
         }
 
         private DataSize multipleIf(DataSize value, int multiplier, boolean shouldMultiply)
         {
-            return shouldMultiply ? DataSize.ofBytes(value.toBytes() * multiplier) : value;
+            return shouldMultiply ? DataSize.ofBytes(saturatedMultiply(value.toBytes(), multiplier)) : value;
         }
 
         private Optional<LocalDynamicFilterConsumer> createDynamicFilter(
@@ -3193,7 +3198,7 @@ public class LocalExecutionPlanner
                     buildSource.getTypes(),
                     collectedDynamicFilters,
                     collectors.build(),
-                    getDynamicFilteringMaxSizePerOperator(partitioned));
+                    multipleIf(getDynamicFilteringMaxSizePerOperator(partitioned), selectiveJoinLimitMultiplier, node.isSelectiveDynamicFilters()));
 
             return Optional.of(filterConsumer);
         }

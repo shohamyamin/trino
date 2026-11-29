@@ -174,7 +174,8 @@ public class RemoveUnsupportedDynamicFilters
                         node.isSpillable(),
                         // When there was no dynamic filter in join, it should remain empty
                         node.getDynamicFilters().isEmpty() ? ImmutableMap.of() : dynamicFilters,
-                        node.getReorderJoinStatsAndCost()),
+                        node.getReorderJoinStatsAndCost(),
+                        node.isSelectiveDynamicFilters()),
                         ImmutableSet.copyOf(consumed));
             }
             return new PlanWithConsumedDynamicFilters(node, ImmutableSet.copyOf(consumed));

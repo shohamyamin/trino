@@ -42,7 +42,9 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerDriver(DataSize.of(200, KILOBYTE))
                 .setPartitionedRangeRowLimitPerDriver(30_000)
                 .setPartitionedMaxSizePerOperator(DataSize.of(5, MEGABYTE))
-                .setMaxSizePerFilter(DataSize.of(10, MEGABYTE)));
+                .setMaxSizePerFilter(DataSize.of(10, MEGABYTE))
+                .setSelectiveJoinLimitMultiplier(10)
+                .setSelectiveJoinBuildRatioThreshold(0.95));
     }
 
     @Test
@@ -61,6 +63,8 @@ public class TestDynamicFilterConfig
                 .put("dynamic-filtering.partitioned.range-row-limit-per-driver", "200000")
                 .put("dynamic-filtering.partitioned.max-size-per-operator", "643kB")
                 .put("dynamic-filtering.max-size-per-filter", "3411kB")
+                .put("dynamic-filtering.selective-join-limit-multiplier", "4")
+                .put("dynamic-filtering.selective-join-build-ratio-threshold", "0.75")
                 .buildOrThrow();
 
         DynamicFilterConfig expected = new DynamicFilterConfig()
@@ -75,7 +79,9 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerDriver(DataSize.of(64, KILOBYTE))
                 .setPartitionedRangeRowLimitPerDriver(200000)
                 .setPartitionedMaxSizePerOperator(DataSize.of(643, KILOBYTE))
-                .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE));
+                .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE))
+                .setSelectiveJoinLimitMultiplier(4)
+                .setSelectiveJoinBuildRatioThreshold(0.75);
 
         assertFullMapping(properties, expected);
     }
