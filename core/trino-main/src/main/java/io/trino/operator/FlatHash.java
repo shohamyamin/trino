@@ -79,6 +79,10 @@ public final class FlatHash
     private int capacity;
     private int mask;
     private int nextGroupId;
+
+    // the group of the previous key, see putIfAbsent
+    private long lastHash;
+    private int lastGroupId = -1;
     private int maxFill;
 
     public FlatHash(FlatHashStrategy flatHashStrategy, boolean cacheHashValue, int expectedSize, UpdateMemory checkMemoryReservation)
@@ -256,17 +260,28 @@ public final class FlatHash
 
     public int putIfAbsent(Block[] blocks, int position, long hash)
     {
+        // Input that is clustered on the grouping keys repeats the previous key in adjacent rows. The record of
+        // the previous group was just touched, so comparing with it is much cheaper than probing the table.
+        int previousGroupId = lastGroupId;
+        if (hash == lastHash && previousGroupId >= 0 && !isReleasingOutput() && valueIdentical(previousGroupId, blocks, position, hash)) {
+            return previousGroupId;
+        }
+
         int index = getIndex(blocks, position, hash);
         if (index >= 0) {
             int groupId = groupIdsByHash[index];
             if (groupId < 0) {
                 throw new IllegalStateException("groupId out of range");
             }
+            lastHash = hash;
+            lastGroupId = groupId;
             return groupId;
         }
 
         index = -index - 1;
         int groupId = addNewGroup(index, blocks, position, hash);
+        lastHash = hash;
+        lastGroupId = groupId;
         if (nextGroupId >= maxFill) {
             rehash(0);
         }

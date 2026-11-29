@@ -31,8 +31,11 @@ import io.trino.testing.TestingSession;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 
@@ -200,6 +203,55 @@ public class TestGroupByHash
                     }
                 }
             }
+        }
+    }
+
+    @Test
+    public void testClusteredKeys()
+    {
+        for (GroupByHashType groupByHashType : GroupByHashType.values()) {
+            // sorted runs, repeated keys across page boundaries, nulls and enough groups to rehash
+            GroupByHash groupByHash = groupByHashType.createGroupByHash(10, NOOP);
+            Map<Long, Integer> groupIdsByKey = new HashMap<>();
+            Integer nullGroupId = null;
+            Random random = new Random(7);
+            long key = 0;
+            for (int pageNumber = 0; pageNumber < 50; pageNumber++) {
+                Long[] keys = new Long[1 + random.nextInt(2000)];
+                for (int i = 0; i < keys.length; i++) {
+                    int choice = random.nextInt(10);
+                    if (choice == 0) {
+                        keys[i] = null;
+                    }
+                    else if (choice < 3) {
+                        // go back to an older key
+                        keys[i] = (long) random.nextInt((int) key + 1);
+                    }
+                    else {
+                        // stay in the current run or start a new one
+                        if (random.nextInt(4) == 0) {
+                            key++;
+                        }
+                        keys[i] = key;
+                    }
+                }
+                Page page = new Page(createLongsBlock(keys));
+                int[] groupIds = getGroupIds(groupByHash, page);
+                for (int i = 0; i < keys.length; i++) {
+                    if (keys[i] == null) {
+                        if (nullGroupId == null) {
+                            nullGroupId = groupIds[i];
+                        }
+                        assertThat(groupIds[i]).isEqualTo(nullGroupId);
+                    }
+                    else {
+                        Integer expected = groupIdsByKey.putIfAbsent(keys[i], groupIds[i]);
+                        assertThat(groupIds[i]).isEqualTo(expected == null ? groupIds[i] : expected);
+                    }
+                }
+            }
+            assertThat(groupByHash.getGroupCount()).isEqualTo(groupIdsByKey.size() + (nullGroupId == null ? 0 : 1));
+            assertThat(groupIdsByKey.values().stream().distinct().count()).isEqualTo(groupIdsByKey.size());
         }
     }
 

@@ -60,6 +60,11 @@ public class BigintGroupByHash
     // reverse index from the groupId back to the value
     private long[] valuesByGroupId;
 
+    // The group of the previous non-null value. Input that is clustered on the grouping key (sorted or
+    // time ordered tables) repeats the same value in adjacent rows, which then skip probing the hash table.
+    private long lastValue;
+    private int lastGroupId = -1;
+
     private int nextGroupId;
     private DictionaryLookBack dictionaryLookBack;
 
@@ -200,6 +205,9 @@ public class BigintGroupByHash
         }
 
         long value = BIGINT.getLong(block, position);
+        if (value == lastValue && lastGroupId >= 0) {
+            return lastGroupId;
+        }
         int hashPosition = getHashPosition(value, mask);
 
         // look for an empty slot or a slot containing this key
@@ -210,6 +218,8 @@ public class BigintGroupByHash
             }
 
             if (value == values[hashPosition]) {
+                lastValue = value;
+                lastGroupId = groupId;
                 return groupId;
             }
 
@@ -228,6 +238,8 @@ public class BigintGroupByHash
         values[hashPosition] = value;
         valuesByGroupId[groupId] = value;
         groupIds[hashPosition] = groupId;
+        lastValue = value;
+        lastGroupId = groupId;
 
         // increase capacity, if necessary
         if (needRehash()) {
