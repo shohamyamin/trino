@@ -506,6 +506,21 @@ public final class MetadataManager
     }
 
     @Override
+    public Optional<TableHandle> getCommonTableHandle(Session session, TableHandle left, TableHandle right)
+    {
+        if (left.equals(right)) {
+            return Optional.of(left);
+        }
+        if (!left.catalogHandle().equals(right.catalogHandle()) || !left.transaction().equals(right.transaction())) {
+            return Optional.empty();
+        }
+        CatalogHandle catalogHandle = left.catalogHandle();
+        ConnectorMetadata metadata = getMetadata(session, catalogHandle);
+        return metadata.getCommonTableHandle(session.toConnectorSession(catalogHandle), left.connectorHandle(), right.connectorHandle())
+                .map(handle -> new TableHandle(catalogHandle, handle, left.transaction()));
+    }
+
+    @Override
     public Optional<Object> getInfo(Session session, TableHandle handle)
     {
         CatalogHandle catalogHandle = handle.catalogHandle();

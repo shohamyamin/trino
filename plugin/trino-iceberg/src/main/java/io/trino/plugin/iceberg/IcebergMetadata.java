@@ -3959,6 +3959,28 @@ public class IcebergMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> getCommonTableHandle(ConnectorSession session, ConnectorTableHandle left, ConnectorTableHandle right)
+    {
+        if (left.equals(right)) {
+            return Optional.of(left);
+        }
+        if (!(left instanceof IcebergTableHandle leftHandle) || !(right instanceof IcebergTableHandle rightHandle) ||
+                leftHandle.getLimit().isPresent() || rightHandle.getLimit().isPresent()) {
+            return Optional.empty();
+        }
+        // The unenforced predicate only prunes files and row groups, the engine applies it again.
+        // A union of both predicates reads every row that either handle reads.
+        TupleDomain<IcebergColumnHandle> unenforcedPredicate = TupleDomain.columnWiseUnion(leftHandle.getUnenforcedPredicate(), rightHandle.getUnenforcedPredicate());
+        Set<IcebergColumnHandle> constraintColumns = Sets.union(leftHandle.getConstraintColumns(), rightHandle.getConstraintColumns()).immutableCopy();
+        IcebergTableHandle common = leftHandle.withUnenforcedPredicate(unenforcedPredicate, constraintColumns);
+        if (!common.equals(rightHandle.withUnenforcedPredicate(unenforcedPredicate, constraintColumns))) {
+            // the handles differ in more than the unenforced predicate
+            return Optional.empty();
+        }
+        return Optional.of(common);
+    }
+
+    @Override
     public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(ConnectorSession session, ConnectorTableHandle handle, Constraint constraint)
     {
         IcebergTableHandle table = (IcebergTableHandle) handle;

@@ -157,6 +157,15 @@ public interface Metadata
      */
     Optional<PartitioningHandle> getCommonPartitioning(Session session, PartitioningHandle left, PartitioningHandle right);
 
+    /**
+     * Return a table handle that reads every row that either {@code left} or {@code right} reads, when the
+     * unenforced predicates of both handles are still applied by the engine.
+     */
+    default Optional<TableHandle> getCommonTableHandle(Session session, TableHandle left, TableHandle right)
+    {
+        return left.equals(right) ? Optional.of(left) : Optional.empty();
+    }
+
     Optional<Object> getInfo(Session session, TableHandle handle);
 
     /**

@@ -245,6 +245,21 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Return a table handle that reads every row that either {@code left} or {@code right} reads,
+     * provided that the engine still applies every predicate that the connector does not guarantee
+     * for these handles (the unenforced predicate). The handles must produce the same columns, and
+     * the returned handle must not guarantee (enforce) more than both handles do. Return empty if
+     * there is no such handle.
+     */
+    default Optional<ConnectorTableHandle> getCommonTableHandle(ConnectorSession session, ConnectorTableHandle left, ConnectorTableHandle right)
+    {
+        if (left.equals(right)) {
+            return Optional.of(left);
+        }
+        return Optional.empty();
+    }
+
+    /**
      * Return schema table name for the specified table handle.
      * This method is useful when requiring only {@link SchemaTableName} without other objects.
      *

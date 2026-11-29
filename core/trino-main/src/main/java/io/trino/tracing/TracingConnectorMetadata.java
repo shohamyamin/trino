@@ -236,6 +236,15 @@ public class TracingConnectorMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> getCommonTableHandle(ConnectorSession session, ConnectorTableHandle left, ConnectorTableHandle right)
+    {
+        Span span = startSpan("getCommonTableHandle", left);
+        try (var _ = scopedSpan(span)) {
+            return delegate.getCommonTableHandle(session, left, right);
+        }
+    }
+
+    @Override
     public SchemaTableName getTableName(ConnectorSession session, ConnectorTableHandle table)
     {
         Span span = startSpan("getTableName", table);

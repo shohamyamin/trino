@@ -301,6 +301,15 @@ public class TracingMetadata
     }
 
     @Override
+    public Optional<TableHandle> getCommonTableHandle(Session session, TableHandle left, TableHandle right)
+    {
+        Span span = startSpan("getCommonTableHandle", left);
+        try (var _ = scopedSpan(span)) {
+            return delegate.getCommonTableHandle(session, left, right);
+        }
+    }
+
+    @Override
     public Optional<Object> getInfo(Session session, TableHandle handle)
     {
         Span span = startSpan("getInfo", handle);

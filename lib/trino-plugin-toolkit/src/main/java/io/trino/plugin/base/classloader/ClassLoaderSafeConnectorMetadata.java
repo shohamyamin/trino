@@ -124,6 +124,14 @@ public class ClassLoaderSafeConnectorMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> getCommonTableHandle(ConnectorSession session, ConnectorTableHandle left, ConnectorTableHandle right)
+    {
+        try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {
+            return delegate.getCommonTableHandle(session, left, right);
+        }
+    }
+
+    @Override
     public Optional<ConnectorTableHandle> applyPartitioning(ConnectorSession session, ConnectorTableHandle tableHandle, Optional<ConnectorPartitioningHandle> partitioningHandle, List<ColumnHandle> columns)
     {
         try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {

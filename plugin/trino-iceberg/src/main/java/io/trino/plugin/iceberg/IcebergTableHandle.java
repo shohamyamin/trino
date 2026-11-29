@@ -339,6 +339,32 @@ public class IcebergTableHandle
                 forAnalyze);
     }
 
+    public IcebergTableHandle withUnenforcedPredicate(TupleDomain<IcebergColumnHandle> unenforcedPredicate, Set<IcebergColumnHandle> constraintColumns)
+    {
+        return new IcebergTableHandle(
+                schemaName,
+                tableName,
+                tableType,
+                snapshotId,
+                tableSchemaJson,
+                specId,
+                partitionSpecJsons,
+                partitionSpecSchemaJson,
+                formatVersion,
+                unenforcedPredicate,
+                enforcedPredicate,
+                limit,
+                projectedColumns,
+                nameMappingJson,
+                tableLocation,
+                storageProperties,
+                tablePartitioning,
+                recordScannedFiles,
+                maxScannedFileSize,
+                constraintColumns,
+                forAnalyze);
+    }
+
     public IcebergTableHandle forAnalyze()
     {
         return new IcebergTableHandle(
