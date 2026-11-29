@@ -23,7 +23,7 @@ import jakarta.validation.constraints.Min;
 
 public class CacheConfig
 {
-    private boolean enabled;
+    private boolean enabled = true;
     private double revokingThreshold = 0.9;
     private double revokingTarget = 0.7;
     private boolean cacheCommonSubqueriesEnabled = true;
