@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.FluentFuture;
+import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
@@ -36,6 +37,7 @@ import io.trino.plugin.opa.schema.OpaViewExpression;
 import io.trino.spi.connector.ColumnSchema;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +46,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -51,6 +55,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.net.MediaType.JSON_UTF_8;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.JsonBodyGenerator.jsonBodyGenerator;
@@ -66,6 +71,7 @@ public class OpaHttpClient
     private final Executor executor;
     private final boolean logRequests;
     private final boolean logResponses;
+    private final Semaphore requestPermits;
     private static final Logger log = Logger.get(OpaHttpClient.class);
 
     @Inject
@@ -80,6 +86,8 @@ public class OpaHttpClient
         this.executor = requireNonNull(executor, "executor is null");
         this.logRequests = config.getLogRequests();
         this.logResponses = config.getLogResponses();
+        // fair, so that a call with thousands of requests does not starve the other callers
+        this.requestPermits = new Semaphore(config.getMaxParallelRequests(), true);
     }
 
     public <T> FluentFuture<T> submitOpaRequest(OpaQueryInput input, URI uri, JsonCodec<T> deserializer)
@@ -105,8 +113,32 @@ public class OpaHttpClient
                     new String(requestBodyGenerator.getBody(), UTF_8),
                     request.getHeaders());
         }
-        return FluentFuture.from(httpClient.executeAsync(request, createFullJsonResponseHandler(deserializer)))
-                .transform(response -> parseOpaResponse(response, uri), executor);
+        // At most opa.max-parallel-requests requests are in flight on this node, so that a large
+        // filtering call, or several of them at once, cannot overflow the HTTP client's request queue.
+        acquireRequestPermit();
+        ListenableFuture<FullJsonResponseHandler.JsonResponse<T>> response;
+        try {
+            response = httpClient.executeAsync(request, createFullJsonResponseHandler(deserializer));
+        }
+        catch (RuntimeException e) {
+            requestPermits.release();
+            throw e;
+        }
+        response.addListener(requestPermits::release, directExecutor());
+        return FluentFuture.from(response)
+                .transform(opaResponse -> parseOpaResponse(opaResponse, uri), executor);
+    }
+
+    private void acquireRequestPermit()
+    {
+        try {
+            requestPermits.acquire();
+        }
+        catch (InterruptedException e) {
+            log.error(e, "OPA request was interrupted before it was sent");
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
     }
 
     public <T> T consumeOpaResponse(ListenableFuture<T> opaResponseFuture)
@@ -212,10 +244,30 @@ public class OpaHttpClient
         if (items.isEmpty()) {
             return ImmutableList.of();
         }
-        List<FluentFuture<Optional<X>>> allFutures = items.stream()
-                .map(item -> submitOpaRequest(requestBuilder.apply(item), uri, deserializer)
-                        .transform(result -> parser.apply(item, result), executor))
-                .collect(toImmutableList());
+        // One request is sent per item without batch endpoints (e.g. per column of every table for
+        // information_schema.columns); submitting blocks while the node-wide limit is reached.
+        // Stop submitting once a request has failed, the call fails anyway.
+        AtomicBoolean failed = new AtomicBoolean();
+        List<FluentFuture<Optional<X>>> allFutures = new ArrayList<>(items.size());
+        for (T item : items) {
+            if (failed.get()) {
+                break;
+            }
+            FluentFuture<Optional<X>> future = submitOpaRequest(requestBuilder.apply(item), uri, deserializer)
+                    .transform(result -> parser.apply(item, result), executor);
+            Futures.addCallback(future, new FutureCallback<>()
+            {
+                @Override
+                public void onSuccess(Optional<X> result) {}
+
+                @Override
+                public void onFailure(Throwable t)
+                {
+                    failed.set(true);
+                }
+            }, directExecutor());
+            allFutures.add(future);
+        }
         return consumeOpaResponse(
                 Futures.whenAllComplete(allFutures).call(
                         () -> allFutures.stream()
