@@ -98,7 +98,7 @@ public sealed interface FilterEvaluator
     }
 
     /**
-     * Evaluates the terms of a conjunction one after the other. A term that keeps at most half of the positions it
+     * Evaluates the terms of a conjunction one after the other. A term that keeps at most an eighth of the positions it
      * was tried with, narrows the page before the next term runs. After a failed attempt the next one waits until
      * the selection has halved again.
      */
@@ -108,7 +108,7 @@ public sealed interface FilterEvaluator
 
         public PageNarrowing(int pagePositions)
         {
-            this.threshold = pagePositions / 2;
+            this.threshold = pagePositions / 8;
         }
 
         public SelectedPositions beforeNextTerm(SelectedPositions activePositions, SourcePage page)
@@ -118,7 +118,7 @@ public sealed interface FilterEvaluator
             }
             Optional<SelectedPositions> narrowed = narrowPage(activePositions, page);
             if (narrowed.isPresent()) {
-                threshold = narrowed.get().size() / 2;
+                threshold = narrowed.get().size() / 8;
                 return narrowed.get();
             }
             threshold = activePositions.size() / 2;
