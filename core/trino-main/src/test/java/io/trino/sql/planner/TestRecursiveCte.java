@@ -26,10 +26,13 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
+import io.trino.sql.planner.plan.JoinNode;
 import io.trino.testing.PlanTester;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
+import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
+import static io.trino.execution.warnings.WarningCollector.NOOP;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -50,8 +53,10 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.union;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.window;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.windowFunction;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.WindowNode.Frame.DEFAULT_FRAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRecursiveCte
         extends BasePlanTest
@@ -91,9 +96,9 @@ public class TestRecursiveCte
                                         ImmutableMap.of("expr_0", expression(new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "expr"), new Constant(INTEGER, 2L))))),
                                         filter(
                                                 comparison(LESS_THAN, new Reference(INTEGER, "expr"), new Constant(INTEGER, 6L)),
-                                                project(project(project(
+                                                project(project(project(project(
                                                         ImmutableMap.of("expr", expression(new Constant(INTEGER, 1L))),
-                                                        values()))))))),
+                                                        values())))))))),
                                 // "post-recursion" step with convergence assertion
                                 filter(
                                         ifExpression(
@@ -114,10 +119,60 @@ public class TestRecursiveCte
                                                                                 ImmutableMap.of("expr_0", expression(new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "expr"), new Constant(INTEGER, 2L))))),
                                                                                 filter(
                                                                                         comparison(LESS_THAN, new Reference(INTEGER, "expr"), new Constant(INTEGER, 6L)),
-                                                                                        project(project(project(
+                                                                                        project(project(project(project(
                                                                                                 ImmutableMap.of("expr", expression(new Constant(INTEGER, 1L))),
-                                                                                                values()))))))))))))))));
+                                                                                                values())))))))))))))))));
 
         assertPlan(sql, CREATED, pattern);
+    }
+
+    @Test
+    public void testLinearExpansion()
+    {
+        // the step distributes over UNION ALL, so every recursion level adds one copy of the step to each of the two chains:
+        // the levels returned by the query, and the level after the last one, which must be empty
+        assertThat(countJoins("WITH RECURSIVE t(n) AS (" +
+                "    SELECT 1" +
+                "    UNION ALL" +
+                "    SELECT n + 1 FROM t JOIN (VALUES 1) v(x) ON n >= x WHERE n < 3)" +
+                "SELECT * FROM t", 10))
+                .isEqualTo(10 + 11);
+
+        // a step that aggregates its input does not distribute over UNION ALL: one copy of the whole recursion per level
+        assertThat(countJoins("WITH RECURSIVE t(n) AS (" +
+                "    SELECT 1" +
+                "    UNION ALL" +
+                "    SELECT max(n) + 1 FROM t JOIN (VALUES 1) v(x) ON n >= x HAVING max(n) < 3)" +
+                "SELECT * FROM t", 10))
+                .isEqualTo(11 * 12 / 2);
+    }
+
+    @Test
+    public void testExpansionOfStepsThatDoNotDistributeOverUnionAll()
+    {
+        int depth = 5;
+        int quadratic = (depth + 1) * (depth + 2) / 2;
+        String join = " JOIN (VALUES 1) v(x) ON n >= x";
+
+        assertThat(countJoins("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (SELECT n FROM t ORDER BY n LIMIT 1)" + join + " WHERE n < 3) SELECT * FROM t", depth))
+                .isEqualTo(quadratic);
+        assertThat(countJoins("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT DISTINCT n + 1 FROM t" + join + " WHERE n < 3) SELECT * FROM t", depth))
+                .isEqualTo(quadratic);
+        assertThat(countJoins("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (SELECT n, row_number() OVER (ORDER BY n) rn FROM t)" + join + " WHERE rn = 1) SELECT * FROM t", depth))
+                .isEqualTo(quadratic);
+        // another input of the step is not deterministic
+        assertThat(countJoins("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t JOIN (SELECT random(10) x) v ON n >= x WHERE n < 3) SELECT * FROM t", depth))
+                .isEqualTo(quadratic);
+    }
+
+    private int countJoins(@Language("SQL") String sql, int maxRecursionDepth)
+    {
+        PlanTester planTester = getPlanTester();
+        Session session = Session.builder(planTester.getDefaultSession())
+                .setSystemProperty("max_recursion_depth", Integer.toString(maxRecursionDepth))
+                .build();
+        Plan plan = planTester.inTransaction(session, transactionSession ->
+                planTester.createPlan(transactionSession, sql, planTester.getPlanOptimizers(true), CREATED, NOOP, createPlanOptimizersStatsCollector()));
+        return searchFrom(plan.getRoot()).where(JoinNode.class::isInstance).findAll().size();
     }
 }
