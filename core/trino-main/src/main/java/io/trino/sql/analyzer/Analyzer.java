@@ -101,12 +101,13 @@ public class Analyzer
         try (var _ = scopedSpan(tracer, "access-control")) {
             // check column access permissions for each table
             analysis.getTableColumnReferences().forEach((accessControlInfo, tableColumnReferences) ->
-                    tableColumnReferences.forEach((tableAndBranch, columns) ->
-                            accessControlInfo.getAccessControl().checkCanSelectFromColumns(
+                    AccessControlCalls.forEachConcurrently(
+                            ImmutableList.copyOf(tableColumnReferences.entrySet()),
+                            entry -> accessControlInfo.getAccessControl().checkCanSelectFromColumns(
                                     accessControlInfo.getSecurityContext(session.getRequiredTransactionId(), session.getQueryId(), session.getStart()),
-                                    tableAndBranch.tableName(),
-                                    tableAndBranch.branch(),
-                                    columns)));
+                                    entry.getKey().tableName(),
+                                    entry.getKey().branch(),
+                                    entry.getValue())));
         }
 
         return analysis;

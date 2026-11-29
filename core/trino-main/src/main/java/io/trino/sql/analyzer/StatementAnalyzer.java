@@ -306,6 +306,7 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -2390,6 +2391,8 @@ class StatementAnalyzer
             List<Field> fields = fieldBuilder.build();
             List<ColumnSchema> columnSchemas = columnSchemaBuilder.build();
 
+            // row filters do not depend on the masks, so both calls go to the access control at the same time
+            CompletableFuture<List<ViewExpression>> rowFilters = AccessControlCalls.start(() -> accessControl.getRowFilters(session.toSecurityContext(), name));
             Map<ColumnSchema, ViewExpression> masks = accessControl.getColumnMasks(session.toSecurityContext(), name, columnSchemas);
 
             for (Field field : fields) {
@@ -2405,7 +2408,7 @@ class StatementAnalyzer
                 });
             }
 
-            accessControl.getRowFilters(session.toSecurityContext(), name)
+            AccessControlCalls.await(rowFilters)
                     .forEach(filter -> analyzeRowFilter(session.getIdentity().getUser(), table, name, accessControlScope, filter));
         }
 
