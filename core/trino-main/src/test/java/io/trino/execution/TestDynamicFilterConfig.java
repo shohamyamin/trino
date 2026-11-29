@@ -44,7 +44,7 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerOperator(DataSize.of(5, MEGABYTE))
                 .setMaxSizePerFilter(DataSize.of(10, MEGABYTE))
                 .setSelectiveJoinLimitMultiplier(10)
-                .setSelectiveJoinBuildRatioThreshold(0.5));
+                .setSelectiveJoinBuildRatioThreshold(0.95));
     }
 
     @Test

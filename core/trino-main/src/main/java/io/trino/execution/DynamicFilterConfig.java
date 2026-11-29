@@ -89,7 +89,7 @@ public class DynamicFilterConfig
      * their dynamic filters with the limits above multiplied by this factor.
      */
     private int selectiveJoinLimitMultiplier = 10;
-    private double selectiveJoinBuildRatioThreshold = 0.5;
+    private double selectiveJoinBuildRatioThreshold = 0.95;
 
     public boolean isEnableDynamicFiltering()
     {
