@@ -45,6 +45,7 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createInSetDynamicFilterEvaluator;
+import static java.util.Comparator.comparingInt;
 import static java.util.Objects.requireNonNull;
 
 public final class DynamicPageFilter
@@ -128,11 +129,18 @@ public final class DynamicPageFilter
         CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
         // We translate each conjunct into separate FilterEvaluator to make it easy to profile selectivity
         // of dynamic filter per column and drop them if they're ineffective
-        List<Supplier<FilterEvaluator>> subExpressionEvaluators = currentPredicate.getDomains().orElseThrow()
+        // Evaluate the domains with the fewest ranges first: they are cheap to test and their survivors reduce
+        // the positions that the larger domains (big hash sets, cache misses) have to check. Without this the
+        // order is the order in which the domains were collected, which follows the order of the scan columns.
+        List<Map.Entry<ColumnHandle, Domain>> orderedDomains = currentPredicate.getDomains().orElseThrow()
                 .entrySet().stream()
+                .map(entry -> Map.entry(entry.getKey(), collapseConsecutiveValues(entry.getValue())))
+                .sorted(comparingInt(entry -> getRangeCount(entry.getValue())))
+                .collect(toImmutableList());
+        List<Supplier<FilterEvaluator>> subExpressionEvaluators = orderedDomains.stream()
                 .map(entry -> {
                     Symbol symbol = columnHandles.get(entry.getKey());
-                    Domain domain = collapseConsecutiveValues(entry.getValue());
+                    Domain domain = entry.getValue();
                     Optional<Supplier<FilterEvaluator>> inSetEvaluator = createInSetEvaluator(compiler, charVarcharCoercion, symbol, domain);
                     if (inSetEvaluator.isPresent()) {
                         return inSetEvaluator;
@@ -152,6 +160,14 @@ public final class DynamicPageFilter
             }
             return new DynamicFilterEvaluator(filterEvaluators, selectivityThreshold);
         };
+    }
+
+    private static int getRangeCount(Domain domain)
+    {
+        if (domain.getValues() instanceof SortedRangeSet values) {
+            return values.getRangeCount();
+        }
+        return Integer.MAX_VALUE;
     }
 
     // Builds the filter from the values of a discrete set of non-null values, which is what an equi-join produces
