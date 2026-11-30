@@ -31,6 +31,7 @@ import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
+import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IsNull;
@@ -66,6 +67,7 @@ import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.TestingIr.between;
+import static io.trino.sql.ir.TestingIr.comparison;
 import static java.lang.Math.toIntExact;
 import static org.openjdk.jmh.annotations.Scope.Thread;
 
@@ -114,6 +116,16 @@ public class BenchmarkColumnarFilter
                         FUNCTION_RESOLUTION.resolveOperator(OperatorType.LESS_THAN, ImmutableList.of(type, type)),
                         new Constant(type, CONSTANT),
                         new Reference(type, COL_0));
+            }
+        },
+        NOT_EQUAL {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return comparison(
+                        ComparisonOperator.NOT_EQUAL,
+                        new Reference(type, COL_0),
+                        new Constant(type, CONSTANT));
             }
         },
         IS_NULL {
