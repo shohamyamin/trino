@@ -28,8 +28,10 @@ import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.cache.MemoryParquetFooterCache;
+import io.trino.parquet.cache.MemoryParquetMetadataCache;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
+import io.trino.parquet.cache.ParquetMetadataCache;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.reader.ChunkedInputStream;
 import io.trino.parquet.reader.MetadataReader;
@@ -77,10 +79,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.units.DataSize.Unit.BYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_ENVIRONMENT;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_STATS;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -287,6 +291,62 @@ class TestIcebergPageSourceProvider
     }
 
     @Test
+    void testParsedParquetFootersAreCached(@TempDir Path tempDir)
+            throws IOException
+    {
+        ColumnIdentity regionkeyIdentity = new ColumnIdentity(1, "regionkey", PRIMITIVE, ImmutableList.of());
+        IcebergColumnHandle regionkeyHandle = IcebergColumnHandle.optional(regionkeyIdentity).columnType(BIGINT).build();
+        Schema tableSchema = new Schema(optional(regionkeyIdentity.getId(), "regionkey", Types.LongType.get()));
+        Path dataFilePath = tempDir.resolve("data.parquet");
+        writeParquetFileToDisk(dataFilePath, ImmutableList.of(BIGINT), ImmutableList.of("regionkey"), new Page(createBigintBlock(1L, 2L, 3L)));
+        LocalInputFile dataInputFile = new LocalInputFile(dataFilePath.toFile());
+
+        MemoryParquetMetadataCache memoryCache = new MemoryParquetMetadataCache(DataSize.of(1, MEGABYTE));
+        AtomicInteger loads = new AtomicInteger();
+        ParquetMetadataCache cache = (key, loader) -> memoryCache.get(key, () -> {
+            loads.incrementAndGet();
+            return loader.load();
+        });
+        IcebergPageSourceProvider provider = createPageSourceProvider(MemoryContext.NO_LIMIT, cache);
+
+        // every split of the file reads the same footer
+        for (int split = 0; split < 3; split++) {
+            try (ConnectorPageSource pageSource = provider.createPageSource(
+                    createSession(),
+                    ImmutableList.of(regionkeyHandle),
+                    tableSchema,
+                    PartitionSpec.unpartitioned(),
+                    new PartitionData(new Object[] {}),
+                    ImmutableList.of(),
+                    DynamicFilter.EMPTY,
+                    TupleDomain.all(),
+                    TupleDomain.all(),
+                    dataInputFile.location().toString(),
+                    0,
+                    dataInputFile.length(),
+                    dataInputFile.length(),
+                    3, // fileRecordCount
+                    PARQUET,
+                    new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of()),
+                    OptionalLong.of(0), // dataSequenceNumber
+                    OptionalLong.empty(),
+                    Optional.empty(),
+                    newSimpleAggregatedMemoryContext(),
+                    Optional.empty())) {
+                long rows = 0;
+                while (!pageSource.isFinished()) {
+                    SourcePage page = pageSource.getNextSourcePage();
+                    if (page != null) {
+                        rows += page.getPositionCount();
+                    }
+                }
+                assertThat(rows).isEqualTo(3);
+            }
+        }
+        assertThat(loads).hasValue(1);
+    }
+
+    @Test
     void testParquetFooterCacheMissAndHit()
             throws IOException
     {
@@ -402,6 +462,11 @@ class TestIcebergPageSourceProvider
 
     private static IcebergPageSourceProvider createPageSourceProvider(MemoryContext memoryContext)
     {
+        return createPageSourceProvider(memoryContext, ParquetMetadataCache.noop());
+    }
+
+    private static IcebergPageSourceProvider createPageSourceProvider(MemoryContext memoryContext, ParquetMetadataCache parquetMetadataCache)
+    {
         BlocksHashFactory blocksHashFactory = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())).createBlocksHashFactory();
         return new IcebergPageSourceProvider(
                 new DefaultIcebergFileSystemFactory(new HdfsFileSystemFactory(HDFS_ENVIRONMENT, HDFS_FILE_SYSTEM_STATS)),
@@ -411,6 +476,7 @@ class TestIcebergPageSourceProvider
                 PARQUET_READER_CONFIG.toParquetReaderOptions(),
                 TESTING_TYPE_MANAGER,
                 ParquetFooterCache.noop(),
+                parquetMetadataCache,
                 blocksHashFactory,
                 ENCRYPTION_MANAGER_FACTORY,
                 memoryContext,

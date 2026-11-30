@@ -46,6 +46,7 @@ import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
+import io.trino.parquet.cache.ParquetMetadataCache;
 import io.trino.parquet.crypto.DecryptionKeyRetriever;
 import io.trino.parquet.crypto.FileDecryptionProperties;
 import io.trino.parquet.metadata.FileMetadata;
@@ -269,6 +270,7 @@ public class IcebergPageSourceProvider
     private final ParquetReaderOptions parquetReaderOptions;
     private final TypeManager typeManager;
     private final ParquetFooterCache parquetFooterCache;
+    private final ParquetMetadataCache parquetMetadataCache;
     private final BlocksHashFactory blocksHashFactory;
     private final EncryptionManagerFactory encryptionManagerFactory;
     private final AggregatedMemoryContext providerMemoryContext;
@@ -287,6 +289,7 @@ public class IcebergPageSourceProvider
             ParquetReaderOptions parquetReaderOptions,
             TypeManager typeManager,
             ParquetFooterCache parquetFooterCache,
+            ParquetMetadataCache parquetMetadataCache,
             BlocksHashFactory blocksHashFactory,
             EncryptionManagerFactory encryptionManagerFactory,
             MemoryContext sharedMemoryContext,
@@ -300,6 +303,7 @@ public class IcebergPageSourceProvider
         this.parquetReaderOptions = requireNonNull(parquetReaderOptions, "parquetReaderOptions is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.parquetFooterCache = requireNonNull(parquetFooterCache, "parquetFooterCache is null");
+        this.parquetMetadataCache = requireNonNull(parquetMetadataCache, "parquetMetadataCache is null");
         this.blocksHashFactory = requireNonNull(blocksHashFactory, "blocksHashFactory is null");
         this.encryptionManagerFactory = requireNonNull(encryptionManagerFactory, "encryptionManagerFactory is null");
         this.deleteLoadingExecutor = requireNonNull(deleteLoadingExecutor, "deleteLoadingExecutor is null");
@@ -762,6 +766,7 @@ public class IcebergPageSourceProvider
                     domainCompactionThreshold,
                     fileFormatDataSourceStats,
                     parquetFooterCache,
+                    parquetMetadataCache,
                     nameMapping,
                     partitionFieldValues,
                     partitionKeys,
@@ -1223,6 +1228,7 @@ public class IcebergPageSourceProvider
             int domainCompactionThreshold,
             FileFormatDataSourceStats fileFormatDataSourceStats,
             ParquetFooterCache parquetFooterCache,
+            ParquetMetadataCache parquetMetadataCache,
             Optional<NameMapping> nameMapping,
             Map<Integer, Object> partitionFieldValues,
             Map<Integer, Optional<String>> partitionKeys,
@@ -1234,7 +1240,7 @@ public class IcebergPageSourceProvider
         ParquetDataSource dataSource = null;
         try {
             dataSource = createDataSource(inputFile, OptionalLong.of(fileSize), options, memoryContext, fileFormatDataSourceStats);
-            ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), parquetFileDecryptionProperties, parquetFooterCache, new ParquetFooterCacheKey(inputFile.location().toString(), fileSize));
+            ParquetMetadata parquetMetadata = readParquetMetadata(dataSource, options, parquetFileDecryptionProperties, parquetFooterCache, parquetMetadataCache, new ParquetFooterCacheKey(inputFile.location().toString(), fileSize));
             FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
             MessageType fileSchema = fileMetaData.getSchema();
             if (nameMapping.isPresent() && !ParquetSchemaUtil.hasIds(fileSchema)) {
@@ -1442,6 +1448,23 @@ public class IcebergPageSourceProvider
             String message = "Error opening Iceberg split %s (offset=%s, length=%s): %s".formatted(inputFile.location(), start, length, e.getMessage());
             throw new TrinoException(ICEBERG_CANNOT_OPEN_SPLIT, message, e);
         }
+    }
+
+    private static ParquetMetadata readParquetMetadata(
+            ParquetDataSource dataSource,
+            ParquetReaderOptions options,
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            ParquetFooterCache parquetFooterCache,
+            ParquetMetadataCache parquetMetadataCache,
+            ParquetFooterCacheKey cacheKey)
+            throws IOException
+    {
+        if (parquetFileDecryptionProperties.isPresent()) {
+            // The metadata of encrypted files holds per-reader decryption state and must not be shared
+            return MetadataReader.readFooter(dataSource, options, Optional.empty(), parquetFileDecryptionProperties, parquetFooterCache, cacheKey);
+        }
+        // Iceberg data and delete files are never modified in place, so the location and size identify the footer
+        return parquetMetadataCache.get(cacheKey, () -> MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty(), parquetFooterCache, cacheKey));
     }
 
     @VisibleForTesting
