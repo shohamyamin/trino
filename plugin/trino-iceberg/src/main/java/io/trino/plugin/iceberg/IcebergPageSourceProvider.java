@@ -48,6 +48,7 @@ import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
 import io.trino.parquet.crypto.DecryptionKeyRetriever;
 import io.trino.parquet.crypto.FileDecryptionProperties;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
@@ -184,6 +185,7 @@ import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
+import static io.trino.parquet.predicate.TupleDomainParquetPredicate.getDomain;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createDataSource;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
 import static io.trino.plugin.iceberg.GeoSpatialUtils.isGeospatialType;
@@ -469,7 +471,9 @@ public class IcebergPageSourceProvider
                 dataSequenceNumber,
                 fileFirstRowId,
                 memoryContext.newAggregatedMemoryContext(),
-                parquetFileDecryptionProperties);
+                parquetFileDecryptionProperties,
+                dynamicFilter,
+                partitionKeys.keySet());
 
         ConnectorPageSource pageSource = readerPageSourceWithRowPositions.pageSource();
 
@@ -700,7 +704,9 @@ public class IcebergPageSourceProvider
                 OptionalLong.empty(),
                 OptionalLong.empty(),
                 memoryContext,
-                createParquetFileDecryptionProperties(delete.fileDecryptionData().map(ParquetFileDecryptionData.class::cast), arePlaintextFilesAllowedForEncryptedTables(session)))
+                createParquetFileDecryptionProperties(delete.fileDecryptionData().map(ParquetFileDecryptionData.class::cast), arePlaintextFilesAllowedForEncryptedTables(session)),
+                DynamicFilter.EMPTY,
+                ImmutableSet.of())
                 .pageSource();
     }
 
@@ -723,7 +729,9 @@ public class IcebergPageSourceProvider
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
-            Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            DynamicFilter dynamicFilter,
+            Set<Integer> partitionColumnIds)
     {
         return switch (fileFormat) {
             case ORC -> createOrcPageSource(
@@ -768,7 +776,9 @@ public class IcebergPageSourceProvider
                     dataSequenceNumber,
                     fileFirstRowId,
                     memoryContext,
-                    parquetFileDecryptionProperties);
+                    parquetFileDecryptionProperties,
+                    dynamicFilter,
+                    partitionColumnIds);
             case AVRO -> createAvroPageSource(
                     inputFile,
                     start,
@@ -1229,7 +1239,9 @@ public class IcebergPageSourceProvider
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
-            Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            DynamicFilter dynamicFilter,
+            Set<Integer> partitionColumnIds)
     {
         ParquetDataSource dataSource = null;
         try {
@@ -1404,6 +1416,9 @@ public class IcebergPageSourceProvider
                     Optional.of(parquetPredicate),
                     Optional.empty(),
                     parquetMetadata.getDecryptionContext());
+            if (!options.isIgnoreStatistics() && dynamicFilter.shouldRefreshDuringScan()) {
+                setRowGroupFilter(parquetReader, dynamicFilter, descriptorsByPath, partitionColumnIds, dataSourceId);
+            }
 
             ConnectorPageSource pageSource = new ParquetPageSource(parquetReader);
             pageSource = transforms.build(pageSource);
@@ -1442,6 +1457,53 @@ public class IcebergPageSourceProvider
             String message = "Error opening Iceberg split %s (offset=%s, length=%s): %s".formatted(inputFile.location(), start, length, e.getMessage());
             throw new TrinoException(ICEBERG_CANNOT_OPEN_SPLIT, message, e);
         }
+    }
+
+    /**
+     * Skips the remaining row groups whose statistics cannot match the current predicate of a dynamic filter
+     * that narrows while the scan runs, like the boundary of a TopN.
+     */
+    private static void setRowGroupFilter(
+            ParquetReader parquetReader,
+            DynamicFilter dynamicFilter,
+            Map<List<String>, ColumnDescriptor> descriptorsByPath,
+            Set<Integer> partitionColumnIds,
+            ParquetDataSourceId dataSourceId)
+    {
+        Map<Integer, ColumnDescriptor> descriptorsById = descriptorsByPath.values().stream()
+                .filter(descriptor -> descriptor.getPrimitiveType().getId() != null)
+                .collect(toImmutableMap(descriptor -> descriptor.getPrimitiveType().getId().intValue(), identity(), (first, _) -> first));
+        Map<IcebergColumnHandle, ColumnDescriptor> filterColumns = new HashMap<>();
+        for (ColumnHandle covered : dynamicFilter.getColumnsCovered()) {
+            IcebergColumnHandle column = (IcebergColumnHandle) covered;
+            // Parquet only stores statistics for primitive columns, partition values are not read from the file
+            if (column.getColumnIdentity().getTypeCategory() == PRIMITIVE && !column.isMetadataColumn() && !partitionColumnIds.contains(column.getId())) {
+                ColumnDescriptor descriptor = descriptorsById.get(column.getId());
+                if (descriptor != null) {
+                    filterColumns.put(column, descriptor);
+                }
+            }
+        }
+        if (filterColumns.isEmpty()) {
+            return;
+        }
+        parquetReader.setRowGroupFilter(group -> {
+            TupleDomain<ColumnHandle> predicate = dynamicFilter.getCurrentPredicate();
+            if (predicate.isNone()) {
+                return false;
+            }
+            for (Map.Entry<ColumnHandle, Domain> entry : predicate.getDomains().orElseThrow().entrySet()) {
+                ColumnDescriptor descriptor = filterColumns.get(entry.getKey());
+                if (descriptor != null) {
+                    ColumnChunkMetadata chunk = group.prunedBlockMetadata().getColumnChunkMetaData(descriptor);
+                    Domain range = getDomain(descriptor, entry.getValue().getType(), chunk.getValueCount(), chunk.getStatistics(), dataSourceId, UTC);
+                    if (!entry.getValue().overlaps(range)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        });
     }
 
     @VisibleForTesting
