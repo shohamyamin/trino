@@ -114,10 +114,7 @@ public class ParquetMetadata
     public List<BlockMetadata> getBlocks(long splitStart, long splitLength)
             throws IOException
     {
-        List<SchemaElement> schema = parquetMetadata.getSchema();
-        validateParquet(!schema.isEmpty(), dataSourceId, "Schema is empty");
-
-        MessageType messageType = readParquetSchema(schema);
+        MessageType messageType = fileMetadata.getSchema();
         List<BlockMetadata> blocks = new ArrayList<>();
         List<RowGroup> rowGroups = parquetMetadata.getRow_groups();
 
@@ -228,15 +225,6 @@ public class ParquetMetadata
         // Note: Do not rely on org.apache.parquet.format.RowGroup.getFile_offset or org.apache.parquet.format.ColumnChunk.getFile_offset
         // because some versions of parquet-cpp-arrow (and potentially other writers) set it incorrectly
         return column.getStartingPos();
-    }
-
-    private static MessageType readParquetSchema(List<SchemaElement> schema)
-    {
-        Iterator<SchemaElement> schemaIterator = schema.iterator();
-        SchemaElement rootSchema = schemaIterator.next();
-        Types.MessageTypeBuilder builder = Types.buildMessage();
-        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children());
-        return builder.named(rootSchema.name);
     }
 
     private static void readTypeSchema(Types.GroupBuilder<?> builder, Iterator<SchemaElement> schemaIterator, int typeCount)
