@@ -96,6 +96,7 @@ import io.trino.operator.TableMutationOperator.TableMutationOperatorFactory;
 import io.trino.operator.TableScanOperator.TableScanOperatorFactory;
 import io.trino.operator.TableWriterOperator.TableWriterOperatorFactory;
 import io.trino.operator.TaskContext;
+import io.trino.operator.TopNDynamicFilter;
 import io.trino.operator.TopNOperator;
 import io.trino.operator.TopNRankingOperator;
 import io.trino.operator.ValuesOperator.ValuesOperatorFactory;
@@ -333,6 +334,7 @@ import static io.trino.SystemSessionProperties.getWriterScalingMinDataProcessed;
 import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled;
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled;
+import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
@@ -887,6 +889,8 @@ public class LocalExecutionPlanner
     private class Visitor
             extends PlanVisitor<PhysicalOperation, LocalExecutionPlanContext>
     {
+        private final Map<PlanNodeId, TopNDynamicFilter> topNDynamicFilters = new HashMap<>();
+
         private final Session session;
         private final IrExpressionEvaluator evaluator;
 
@@ -1835,9 +1839,13 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitTopN(TopNNode node, LocalExecutionPlanContext context)
         {
-            PhysicalOperation source = node.getSource().accept(this, context);
-
             List<Symbol> orderBySymbols = node.getOrderingScheme().orderBy();
+            Symbol firstKey = orderBySymbols.getFirst();
+            Optional<TopNDynamicFilter> filter = Optional.empty();
+            if (firstKey.type().isOrderable() && isEnableDynamicFiltering(session)) {
+                filter = createTopNDynamicFilter(node, firstKey);
+            }
+            PhysicalOperation source = node.getSource().accept(this, context);
 
             List<Type> sortTypes = new ArrayList<>();
             List<Integer> sortChannels = new ArrayList<>();
@@ -1854,9 +1862,46 @@ public class LocalExecutionPlanner
                     node.getId(),
                     source.getTypes(),
                     (int) node.getCount(),
-                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders));
+                    orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders),
+                    filter);
 
             return new PhysicalOperation(operator, source.getLayout(), source);
+        }
+
+        /**
+         * Registers a filter that receives the boundary of the TopN when the first sort key is a column
+         * of the table scan below, with only filters and projections in between.
+         * Rows beyond the boundary can neither be returned nor change the result of the TopN.
+         */
+        private Optional<TopNDynamicFilter> createTopNDynamicFilter(TopNNode node, Symbol firstKey)
+        {
+            Symbol key = firstKey;
+            PlanNode source = node.getSource();
+            while (!(source instanceof TableScanNode)) {
+                if (source instanceof FilterNode filterNode) {
+                    source = filterNode.getSource();
+                }
+                else if (source instanceof ProjectNode projectNode && projectNode.getAssignments().get(key) instanceof Reference reference) {
+                    key = Symbol.from(reference);
+                    source = projectNode.getSource();
+                }
+                else {
+                    return Optional.empty();
+                }
+            }
+            TableScanNode scan = (TableScanNode) source;
+            ColumnHandle column = scan.getAssignments().get(key);
+            if (column == null || topNDynamicFilters.containsKey(scan.getId())) {
+                return Optional.empty();
+            }
+            TopNDynamicFilter filter = new TopNDynamicFilter(
+                    column,
+                    node.getSource().getOutputSymbols().indexOf(firstKey),
+                    firstKey.type(),
+                    node.getOrderingScheme().ordering(firstKey),
+                    blockTypeOperators);
+            topNDynamicFilters.put(scan.getId(), filter);
+            return Optional.of(filter);
         }
 
         @Override
@@ -2095,10 +2140,14 @@ public class LocalExecutionPlanner
             Map<Symbol, Integer> outputMappings = outputMappingsBuilder.buildOrThrow();
 
             Optional<Expression> staticFilters = filterExpression.flatMap(this::getStaticFilter);
-            DynamicFilter dynamicFilter = filterExpression
+            DynamicFilter joinDynamicFilter = filterExpression
                     .filter(_ -> sourceNode instanceof TableScanNode)
                     .map(expression -> getDynamicFilter((TableScanNode) sourceNode, expression, context))
                     .orElse(DynamicFilter.EMPTY);
+            // The row filter is built from the join dynamic filters only, the TopN boundary is for the connector
+            boolean hasJoinDynamicFilter = joinDynamicFilter != DynamicFilter.EMPTY;
+            TopNDynamicFilter topNDynamicFilter = topNDynamicFilters.get(sourceNode.getId());
+            DynamicFilter dynamicFilter = topNDynamicFilter == null ? joinDynamicFilter : topNDynamicFilter.and(joinDynamicFilter);
 
             List<Expression> projections = new ArrayList<>();
             for (Symbol symbol : outputSymbols) {
@@ -2109,7 +2158,7 @@ public class LocalExecutionPlanner
                 boolean columnarFilterEvaluationEnabled = isColumnarFilterEvaluationEnabled(session);
                 boolean filterReorderingEnabled = isAdaptiveFilterReorderingEnabled(session);
                 Optional<DynamicPageFilter> dynamicPageFilterFactory = Optional.empty();
-                if (dynamicFilter != DynamicFilter.EMPTY && isEnableDynamicRowFiltering(session)) {
+                if (hasJoinDynamicFilter && isEnableDynamicRowFiltering(session)) {
                     dynamicPageFilterFactory = Optional.of(new DynamicPageFilter(
                             plannerContext,
                             session,
@@ -2176,6 +2225,11 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitTableScan(TableScanNode node, LocalExecutionPlanContext context)
         {
+            return planTableScan(node, context, topNDynamicFilters.get(node.getId()) == null ? DynamicFilter.EMPTY : topNDynamicFilters.get(node.getId()));
+        }
+
+        private PhysicalOperation planTableScan(TableScanNode node, LocalExecutionPlanContext context, DynamicFilter dynamicFilter)
+        {
             PlanNodeId planNodeId = node.getId();
             ImmutableList.Builder<ColumnHandle> columns = ImmutableList.builder();
             ImmutableList.Builder<Type> columnTypes = ImmutableList.builder();
@@ -2194,6 +2248,7 @@ public class LocalExecutionPlanner
                     tableCredentials,
                     columns.build(),
                     columnTypes.build(),
+                    dynamicFilter,
                     context.getTaskContext().aggregateUserMemoryContext());
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }
