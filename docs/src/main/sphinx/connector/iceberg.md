@@ -2535,6 +2535,27 @@ Note that if statistics were previously collected for all columns, they must be
 dropped using the {ref}`drop_extended_stats <drop-extended-stats>` command
 before re-analyzing.
 
+(iceberg-aggregation-pushdown)=
+### Aggregation pushdown
+
+The connector answers global aggregations without `GROUP BY` from the
+metrics of the data files that are stored in the table metadata, without
+reading the data files, when:
+
+* the query uses only `count(*)`, `count(column)`, and `min` or `max` of
+  columns of type `integer`, `bigint`, `date`, `decimal`, `timestamp(6)`, or
+  `timestamp(6) with time zone`,
+* the `WHERE` clause, if any, only filters on partition columns and selects
+  whole files,
+* none of the selected data files has delete files, and
+* every selected data file has the needed metrics.
+
+Bounds of timestamp columns are only used from Parquet files, because ORC
+timestamp statistics have millisecond precision. Other queries read the data
+files as usual. The optimization is disabled together with all other
+[pushdown](/optimizer/pushdown) with the `allow_pushdown_into_connectors`
+session property.
+
 (iceberg-table-redirection)=
 ### Table redirection
 
