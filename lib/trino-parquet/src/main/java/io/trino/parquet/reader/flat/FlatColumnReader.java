@@ -635,22 +635,11 @@ public class FlatColumnReader<BufferType>
         @Override
         public void readNullableValues(ValueDecoder<T> valueDecoder, long[] valueIsValid, int offset, int nonNullCount, int valuesCount)
         {
-            // Only nulls
-            if (nonNullCount == 0) {
-                // Unpack empty null table. This is almost always a no-op. However, in binary type
-                // the last position offset needs to be propagated
-                T tmpBuffer = columnAdapter.createTemporaryBuffer(offset, 0, values);
-                columnAdapter.unpackNullValues(tmpBuffer, values, valueIsValid, offset, 0, valuesCount);
-            }
-            // No nulls
-            else if (nonNullCount == valuesCount) {
+            if (nonNullCount > 0 && nonNullCount == valuesCount) {
                 valueDecoder.read(values, offset, nonNullCount);
             }
             else {
-                // Read data values to a temporary array and unpack the nulls to the actual destination
-                T tmpBuffer = columnAdapter.createTemporaryBuffer(offset, nonNullCount, values);
-                valueDecoder.read(tmpBuffer, 0, nonNullCount);
-                columnAdapter.unpackNullValues(tmpBuffer, values, valueIsValid, offset, nonNullCount, valuesCount);
+                columnAdapter.readNullableValues(valueDecoder, values, valueIsValid, offset, nonNullCount, valuesCount);
             }
             totalNullsCount += valuesCount - nonNullCount;
         }

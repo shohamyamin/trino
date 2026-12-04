@@ -396,6 +396,37 @@ public class TestFlatColumnReader
     }
 
     @Test
+    public void testReadNullableAcrossDictionaryAndPlainPages()
+            throws IOException
+    {
+        Integer[] expected = new Integer[347];
+        DictionaryValuesWriter writer = (DictionaryValuesWriter) getValuesWriter(RLE_DICTIONARY, INT32, OptionalInt.empty());
+        boolean[] isNull = new boolean[131];
+        for (int position = 0; position < isNull.length; position++) {
+            isNull[position] = position % 17 != 0;
+            if (!isNull[position]) {
+                expected[position] = position;
+                writer.writeInteger(position);
+            }
+        }
+        DataPage dictionaryPage = createNullableDataPage(V1, RLE_DICTIONARY, writer, OPTIONAL_FIELD, isNull);
+        for (int position = isNull.length; position < expected.length; position++) {
+            if (position % 2 == 0 || (position >= 188 && position < 286)) {
+                expected[position] = position;
+            }
+        }
+        DataPage plainPage = createNullablePage(Arrays.copyOfRange(expected, isNull.length, expected.length));
+        ColumnReader reader = createColumnReader(OPTIONAL_FIELD);
+        reader.setPageReader(getPageReaderMock(List.of(dictionaryPage, plainPage), getDictionaryPage(writer)), Optional.empty());
+
+        reader.prepareNextRead(4);
+        Block first = readBlock(reader, 282, 282);
+        Block second = readBlock(reader, 61, 61);
+        assertThat(nullableIntValues(first)).containsExactly(Arrays.copyOfRange(expected, 4, 286));
+        assertThat(nullableIntValues(second)).containsExactly(Arrays.copyOfRange(expected, 286, expected.length));
+    }
+
+    @Test
     public void testReadSelectedDictionaryPositions()
             throws IOException
     {
