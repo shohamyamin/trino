@@ -23,6 +23,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import static io.trino.SystemSessionProperties.DEFAULT_FILTER_FACTOR_ENABLED;
+import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
@@ -80,14 +82,37 @@ public class TestCommonFragmentDeduplicator
         assertThat(fragmentCount("QUERY", true)).isEqualTo(fragmentCount("QUERY", false));
     }
 
+    @Test
+    public void testZeroColumnBuildWithUnknownRowCount()
+    {
+        @Language("SQL") String sql =
+                """
+                WITH t AS (SELECT * FROM orders WHERE regexp_like(comment, 'special.*requests'))
+                SELECT count(*) FROM nation CROSS JOIN t a CROSS JOIN t b
+                """;
+        Session session = Session.builder(planTester.getDefaultSession())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .setSystemProperty(DEFAULT_FILTER_FACTOR_ENABLED, "false")
+                .build();
+        assertThat(fragmentCount(session, true, sql)).isEqualTo(fragmentCount(session, false, sql));
+
+        Session estimated = Session.builder(session).setSystemProperty(DEFAULT_FILTER_FACTOR_ENABLED, "true").build();
+        assertThat(fragmentCount(estimated, true, sql)).isLessThan(fragmentCount(estimated, false, sql));
+    }
+
     private int fragmentCount(String retryPolicy, boolean share)
     {
         Session session = Session.builder(planTester.getDefaultSession())
                 .setSystemProperty(RETRY_POLICY, retryPolicy)
-                .setSystemProperty(SHARE_COMMON_FRAGMENTS, Boolean.toString(share))
                 .build();
-        return planTester.inTransaction(session, transactionSession -> {
-            Plan plan = planTester.createPlan(transactionSession, SELF_JOIN, planTester.getPlanOptimizers(false), OPTIMIZED_AND_VALIDATED, NOOP, createPlanOptimizersStatsCollector());
+        return fragmentCount(session, share, SELF_JOIN);
+    }
+
+    private int fragmentCount(Session session, boolean share, @Language("SQL") String sql)
+    {
+        Session testSession = Session.builder(session).setSystemProperty(SHARE_COMMON_FRAGMENTS, Boolean.toString(share)).build();
+        return planTester.inTransaction(testSession, transactionSession -> {
+            Plan plan = planTester.createPlan(transactionSession, sql, planTester.getPlanOptimizers(false), OPTIMIZED_AND_VALIDATED, NOOP, createPlanOptimizersStatsCollector());
             return planTester.createSubPlans(transactionSession, plan, false).getAllFragments().size();
         });
     }
