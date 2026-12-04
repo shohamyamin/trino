@@ -317,11 +317,12 @@ public final class FlatHash
 
     private int findEmptyInVector(long vector, int vectorStartBucket)
     {
-        long controlMatches = match(vector, 0x00_00_00_00_00_00_00_00L);
-        if (controlMatches == 0) {
+        // Occupied control bytes have the high bit set; empty bytes are zero.
+        long emptySlots = ~vector & 0x80_80_80_80_80_80_80_80L;
+        if (emptySlots == 0) {
             return -1;
         }
-        int slot = Long.numberOfTrailingZeros(controlMatches) >>> 3;
+        int slot = Long.numberOfTrailingZeros(emptySlots) >>> 3;
         return bucket(vectorStartBucket + slot);
     }
 
