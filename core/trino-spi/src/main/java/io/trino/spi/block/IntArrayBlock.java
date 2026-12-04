@@ -21,9 +21,9 @@ import java.util.function.ObjLongConsumer;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.spi.block.Bitmap.checkBitRange;
+import static io.trino.spi.block.Bitmap.clear;
 import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBitmapAndAppendUnset;
-import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.BlockUtil.checkArrayRange;
 import static io.trino.spi.block.BlockUtil.checkValidPosition;
 import static io.trino.spi.block.BlockUtil.checkValidRegion;
@@ -156,19 +156,19 @@ public final class IntArrayBlock
         checkArrayRange(positions, offset, length);
 
         long[] newValueIsValid = null;
-        if (valueIsValid != null) {
-            newValueIsValid = new long[Bitmap.wordsForBits(length)];
-        }
         int[] newValues = new int[length];
         for (int i = 0; i < length; i++) {
             int position = positions[offset + i];
             checkValidPosition(position, positionCount);
-            if (valueIsValid != null && Bitmap.isSet(valueIsValid, arrayOffset, position)) {
-                set(newValueIsValid, 0, i);
+            if (valueIsValid != null && !Bitmap.isSet(valueIsValid, arrayOffset, position)) {
+                if (newValueIsValid == null) {
+                    newValueIsValid = Bitmap.allocateWords(length, true);
+                }
+                clear(newValueIsValid, 0, i);
             }
             newValues[i] = values[position + arrayOffset];
         }
-        return new IntArrayBlock(0, length, Bitmap.hasUnsetBit(newValueIsValid, 0, length) ? newValueIsValid : null, newValues);
+        return new IntArrayBlock(0, length, newValueIsValid, newValues);
     }
 
     @Override
