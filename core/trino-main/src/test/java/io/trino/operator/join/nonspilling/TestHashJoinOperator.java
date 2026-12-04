@@ -547,17 +547,17 @@ public class TestHashJoinOperator
                 .row((String) null)
                 .row("a")
                 .pageBreak()
-                .row("c");
+                .row("c")
+                .row("d");
         BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty());
         JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
 
         List<Type> probeTypes = ImmutableList.of(VARCHAR);
         RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
+        // For the single-partition build, "a", "d" and "49" share an initial bucket:
+        // "d" matches further along the chain, while "49" must not return the initial candidate.
         List<Page> probeInput = probePages
-                .row("a")
-                .row("b")
-                .row("c")
-                .row("d")
+                .addBlocksPage(DictionaryBlock.create(8, createStringsBlock("a", "b", "c", "d", "49", null), new int[] {4, 3, 5, 0, 1, 2, 4, 3}))
                 .build();
         OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactory, probePages, Ints.asList(0), false);
 
@@ -565,10 +565,12 @@ public class TestHashJoinOperator
         buildLookupSource(executor, buildSideSetup);
 
         MaterializedResult expected = MaterializedResult.resultBuilder(concat(probeTypes, buildTypes))
+                .row("d", "d")
                 .row("a", "a")
                 .row("a", "a")
                 .row("b", "b")
                 .row("c", "c")
+                .row("d", "d")
                 .build();
 
         assertOperatorEquals(joinOperatorFactory, taskContext.addPipelineContext(0, true, true, false).addDriverContext(), probeInput, expected, true);
