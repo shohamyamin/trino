@@ -318,7 +318,8 @@ public final class CommonFragmentDeduplicator
         }
         // the shared output is not bounded by output buffer limits, so share only outputs that are known to be small
         PlanNodeStatsEstimate estimate = fragment.getStatsAndCosts().getStats().get(fragment.getRoot().getId());
-        if (estimate == null) {
+        // A zero-column output has no estimated column bytes, but each nonempty page still needs buffering.
+        if (estimate == null || estimate.isOutputRowCountUnknown()) {
             return false;
         }
         double outputSize = estimate.getOutputSizeInBytes(fragment.getRoot().getOutputSymbols());
