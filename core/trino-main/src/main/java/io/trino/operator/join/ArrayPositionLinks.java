@@ -15,6 +15,7 @@ package io.trino.operator.join;
 
 import io.airlift.slice.XxHash64;
 import io.trino.spi.Page;
+import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
@@ -32,39 +33,49 @@ public final class ArrayPositionLinks
     public static class FactoryBuilder
             implements PositionLinks.FactoryBuilder
     {
-        private final int[] positionLinks;
-        private int size;
+        private final int positionCount;
+        @Nullable
+        private int[] positionLinks;
 
-        private FactoryBuilder(int size)
+        private FactoryBuilder(int positionCount)
         {
-            positionLinks = new int[size];
-            Arrays.fill(positionLinks, -1);
+            this.positionCount = positionCount;
         }
 
         @Override
         public int link(int left, int right)
         {
-            size++;
+            if (positionLinks == null) {
+                positionLinks = newPositionLinks();
+            }
             positionLinks[left] = right;
             return left;
+        }
+
+        private int[] newPositionLinks()
+        {
+            int[] links = new int[positionCount];
+            Arrays.fill(links, -1);
+            return links;
         }
 
         @Override
         public PositionLinks.Factory build()
         {
+            int[] links = positionLinks == null ? newPositionLinks() : positionLinks;
             return new PositionLinks.Factory()
             {
                 @Override
                 public PositionLinks create(List<JoinFilterFunction> searchFunctions)
                 {
-                    return new ArrayPositionLinks(positionLinks);
+                    return new ArrayPositionLinks(links);
                 }
 
                 @Override
                 public long checksum()
                 {
                     long hash = 0;
-                    for (int positionLink : positionLinks) {
+                    for (int positionLink : links) {
                         hash = XxHash64.hash(hash, positionLink);
                     }
                     return hash;
@@ -75,7 +86,7 @@ public final class ArrayPositionLinks
         @Override
         public boolean isEmpty()
         {
-            return size == 0;
+            return positionLinks == null;
         }
     }
 
