@@ -278,6 +278,7 @@ public class VariableWidthBlockBuilder
 
         if (blockBuilderStatus != null) {
             blockBuilderStatus.addBytes(length * SIZE_IN_BYTES_PER_POSITION);
+            blockBuilderStatus.addBytes(totalSize);
         }
     }
 

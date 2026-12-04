@@ -48,6 +48,18 @@ final class TestVariableWidthBlockBuilder
     }
 
     @Test
+    public void testAppendRangeFillsPage()
+    {
+        ValueBlock source = blockFromValues(List.of("ignored", "abcdefgh", "ijklmnop", "ignored"));
+        PageBuilder pageBuilder = PageBuilder.withMaxPageSize(16, ImmutableList.of(VARCHAR));
+        pageBuilder.getBlockBuilder(0).appendRange(source, 1, 2);
+        pageBuilder.declarePositions(2);
+
+        assertThat(pageBuilder.isFull()).isTrue();
+        assertThat(pageBuilder.getSizeInBytes()).isEqualTo(pageBuilder.getBlockBuilder(0).getSizeInBytes());
+    }
+
+    @Test
     public void testInitialEntryCapacity()
     {
         assertInitialEntryCapacity(0, 1, 1);
