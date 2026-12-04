@@ -16,7 +16,7 @@ package io.trino.execution.buffer;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.slice.Slice;
 
-import java.util.List;
+import java.util.Collection;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -77,7 +77,7 @@ final class SerializedPageReference
                 .toString();
     }
 
-    public static void dereferencePages(List<SerializedPageReference> serializedPageReferences, PagesReleasedListener onPagesReleased)
+    public static void dereferencePages(Collection<SerializedPageReference> serializedPageReferences, PagesReleasedListener onPagesReleased)
     {
         requireNonNull(serializedPageReferences, "serializedPageReferences is null");
         requireNonNull(onPagesReleased, "onPagesReleased is null");

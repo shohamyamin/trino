@@ -24,9 +24,10 @@ import io.airlift.units.DataSize;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.execution.buffer.SerializedPageReference.PagesReleasedListener;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.LinkedList;
+import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -58,7 +59,7 @@ class ClientBuffer
     private final AtomicLong currentSequenceId = new AtomicLong();
 
     @GuardedBy("this")
-    private final LinkedList<SerializedPageReference> pages = new LinkedList<>();
+    private Deque<SerializedPageReference> pages = new ArrayDeque<>(1);
 
     @GuardedBy("this")
     private boolean noMorePages;
@@ -108,11 +109,11 @@ class ClientBuffer
 
     public void destroy()
     {
-        List<SerializedPageReference> removedPages;
+        Deque<SerializedPageReference> removedPages;
         PendingRead pendingRead;
         synchronized (this) {
-            removedPages = ImmutableList.copyOf(pages);
-            pages.clear();
+            removedPages = pages;
+            pages = new ArrayDeque<>(1);
 
             bufferedBytes.set(0);
 
@@ -159,11 +160,11 @@ class ClientBuffer
         int pageCount = 0;
         for (SerializedPageReference page : pages) {
             page.addReference();
+            this.pages.addLast(page);
             pageCount++;
             rowCount += page.getPositionCount();
             bytesAdded += page.getRetainedSizeInBytes();
         }
-        this.pages.addAll(pages);
         rowsAdded.add(rowCount);
         pagesAdded.add(pageCount);
         bufferedBytes.addAndGet(bytesAdded);
