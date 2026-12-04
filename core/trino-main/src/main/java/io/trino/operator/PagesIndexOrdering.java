@@ -13,6 +13,8 @@
  */
 package io.trino.operator;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import static java.util.Objects.requireNonNull;
 
 public class PagesIndexOrdering
@@ -140,14 +142,19 @@ public class PagesIndexOrdering
     /**
      * Returns the index of the median of the three positions.
      */
-    private int median3(PagesIndex pagesIndex, int a, int b, int c)
+    @VisibleForTesting
+    int median3(PagesIndex pagesIndex, int a, int b, int c)
     {
         int ab = comparator.compareTo(pagesIndex, a, b);
-        int ac = comparator.compareTo(pagesIndex, a, c);
+        if (ab == 0) {
+            return b;
+        }
         int bc = comparator.compareTo(pagesIndex, b, c);
-        return (ab < 0 ?
-                (bc < 0 ? b : ac < 0 ? c : a) :
-                (bc > 0 ? b : ac > 0 ? c : a));
+        if (bc == 0 || (ab < 0) == (bc < 0)) {
+            return b;
+        }
+        int ac = comparator.compareTo(pagesIndex, a, c);
+        return (ab < 0) == (ac < 0) ? c : a;
     }
 
     /**

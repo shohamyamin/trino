@@ -27,12 +27,18 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.SequencePageBuilder.createSequencePage;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
+import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
+import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.String.format;
@@ -41,6 +47,34 @@ import static org.assertj.core.data.Percentage.withPercentage;
 
 public class TestPagesIndex
 {
+    @Test
+    public void testMedianOfThree()
+    {
+        PagesIndex index = newPagesIndex(ImmutableList.of(VARCHAR, BIGINT), 5, false);
+        index.addPage(new Page(createStringsBlock(null, "a", "a", "a", "a"), createLongsBlock(1L, 2L, 1L, 1L, null)));
+        PagesIndexComparator comparator = index.createPagesIndexComparator(ImmutableList.of(0, 1), ImmutableList.of(ASC_NULLS_FIRST, DESC_NULLS_LAST)).getComparator();
+        AtomicInteger comparisons = new AtomicInteger();
+        PagesIndexOrdering ordering = new PagesIndexOrdering((pagesIndex, left, right) -> {
+            comparisons.incrementAndGet();
+            return comparator.compareTo(pagesIndex, left, right);
+        });
+
+        for (int a = 0; a < index.getPositionCount(); a++) {
+            for (int b = 0; b < index.getPositionCount(); b++) {
+                for (int c = 0; c < index.getPositionCount(); c++) {
+                    comparisons.set(0);
+                    int median = ordering.median3(index, a, b, c);
+                    // The input rows are in key order; distinct positions may be peers.
+                    int expected = IntStream.of(a, b, c).sorted().toArray()[1];
+                    assertThat(comparator.compareTo(index, median, expected)).isZero();
+                    if (comparator.compareTo(index, b, expected) == 0) {
+                        assertThat(comparisons.get()).isLessThanOrEqualTo(2);
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     public void testEstimatedSize()
     {
