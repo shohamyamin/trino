@@ -13,6 +13,7 @@
  */
 package io.trino.execution.scheduler;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSetMultimap;
@@ -42,6 +43,7 @@ import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SubPlan;
 import io.trino.sql.planner.plan.PlanFragmentId;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -134,15 +136,19 @@ class StageManager
         return stageManager;
     }
 
-    private static List<SubPlan> getSubPlansInTopologicalOrder(SubPlan planTree)
+    @VisibleForTesting
+    static List<SubPlan> getSubPlansInTopologicalOrder(SubPlan planTree)
     {
-        List<SubPlan> subPlans = ImmutableList.copyOf(Traverser.forTree(SubPlan::getChildren).breadthFirst(planTree));
-        if (subPlans.stream().map(subPlan -> subPlan.getFragment().getId()).distinct().count() == subPlans.size()) {
-            return subPlans;
+        Set<PlanFragmentId> seen = new HashSet<>();
+        ImmutableList.Builder<SubPlan> subPlans = ImmutableList.builder();
+        for (SubPlan subPlan : Traverser.forTree(SubPlan::getChildren).breadthFirst(planTree)) {
+            if (!seen.add(subPlan.getFragment().getId())) {
+                // Reverse postorder places every consumer before the shared fragments it reads.
+                return ImmutableList.copyOf(Traverser.forGraph(SubPlan::getChildren).depthFirstPostOrder(planTree)).reverse();
+            }
+            subPlans.add(subPlan);
         }
-        // Some fragments are shared by several consumers. Reverse depth first post order
-        // places every consumer before the fragments it reads.
-        return ImmutableList.copyOf(Traverser.forGraph(SubPlan::getChildren).depthFirstPostOrder(planTree)).reverse();
+        return subPlans.build();
     }
 
     private static StageId getStageId(QueryId queryId, PlanFragmentId fragmentId)
