@@ -58,13 +58,20 @@ class PartitioningExchanger
     public void accept(Page page)
     {
         Page partitionPage = partitionedPagePreparer.apply(page);
-        // assign each row to a partition. The assignments lists are all expected to cleared by the previous iterations
-        if (partitions.length < partitionPage.getPositionCount()) {
-            partitions = new int[partitionPage.getPositionCount()];
+        if (partitionFunction instanceof LocalPartitionGenerator localPartitionGenerator) {
+            long[] rawHashes = localPartitionGenerator.getRawHashes(partitionPage, 0, partitionPage.getPositionCount());
+            for (int position = 0; position < rawHashes.length; position++) {
+                partitionAssignments[localPartitionGenerator.getPartition(rawHashes[position])].add(position);
+            }
         }
-        partitionFunction.getPartitions(partitionPage, 0, partitionPage.getPositionCount(), partitions);
-        for (int position = 0; position < partitionPage.getPositionCount(); position++) {
-            partitionAssignments[partitions[position]].add(position);
+        else {
+            if (partitions.length < partitionPage.getPositionCount()) {
+                partitions = new int[partitionPage.getPositionCount()];
+            }
+            partitionFunction.getPartitions(partitionPage, 0, partitionPage.getPositionCount(), partitions);
+            for (int position = 0; position < partitionPage.getPositionCount(); position++) {
+                partitionAssignments[partitions[position]].add(position);
+            }
         }
 
         // build a page for each partition

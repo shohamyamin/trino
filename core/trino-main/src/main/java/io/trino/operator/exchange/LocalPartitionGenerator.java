@@ -56,11 +56,17 @@ public class LocalPartitionGenerator
         checkArgument(positionOffset + length <= page.getPositionCount(), "End position exceeds page position count: %s > %s", positionOffset + length, page.getPositionCount());
         checkArgument(length <= partitions.length, "Length exceeds partitions length: %s > %s", length, partitions.length);
 
+        long[] rawHashes = getRawHashes(page, positionOffset, length);
+        for (int i = 0; i < length; i++) {
+            partitions[i] = getPartition(rawHashes[i]);
+        }
+    }
+
+    long[] getRawHashes(Page page, int positionOffset, int length)
+    {
         long[] rawHashes = new long[length];
         hashGenerator.hash(page, positionOffset, length, rawHashes);
-        for (int i = 0; i < length; i++) {
-            partitions[i] = processRawHash(rawHashes[i]) & hashMask;
-        }
+        return rawHashes;
     }
 
     public long getRawHash(Page page, int position)

@@ -1145,23 +1145,25 @@ public class TestLocalExchange
             LocalExchangeSource sourceB = exchange.getNextSource();
             assertSource(sourceB, 0);
 
-            sink.addPage(createPage(0));
+            Page firstPage = createPage(0);
+            Page secondPage = createPage(100);
+            sink.addPage(firstPage);
 
             assertSource(sourceA, 1);
             assertSource(sourceB, 1);
             assertThat(sourceA.getBufferInfo().getBufferedBytes() + sourceB.getBufferInfo().getBufferedBytes() >= retainedSizeOfPages(1)).isTrue();
 
-            sink.addPage(createPage(0));
+            sink.addPage(secondPage);
 
             assertSource(sourceA, 2);
             assertSource(sourceB, 2);
             assertThat(sourceA.getBufferInfo().getBufferedBytes() + sourceB.getBufferInfo().getBufferedBytes() >= retainedSizeOfPages(2)).isTrue();
 
-            assertPartitionedRemovePage(sourceA, 0, 2);
+            assertPartitionedRemovePage(sourceA, firstPage, 0, 2);
             assertSource(sourceA, 1);
             assertSource(sourceB, 2);
 
-            assertPartitionedRemovePage(sourceA, 0, 2);
+            assertPartitionedRemovePage(sourceA, secondPage, 0, 2);
             assertSource(sourceA, 0);
             assertSource(sourceB, 2);
 
@@ -1170,11 +1172,11 @@ public class TestLocalExchange
             assertSourceFinished(sourceA);
             assertSource(sourceB, 2);
 
-            assertPartitionedRemovePage(sourceB, 1, 2);
+            assertPartitionedRemovePage(sourceB, firstPage, 1, 2);
             assertSourceFinished(sourceA);
             assertSource(sourceB, 1);
 
-            assertPartitionedRemovePage(sourceB, 1, 2);
+            assertPartitionedRemovePage(sourceB, secondPage, 1, 2);
             assertSourceFinished(sourceA);
             assertSourceFinished(sourceB);
             assertExchangeTotalBufferedBytes(exchange, 0);
@@ -1684,16 +1686,13 @@ public class TestLocalExchange
         assertPageEquals(types, actualPage, expectedPage);
     }
 
-    private static void assertPartitionedRemovePage(LocalExchangeSource source, int partition, int partitionCount)
+    private static void assertPartitionedRemovePage(LocalExchangeSource source, Page inputPage, int partition, int partitionCount)
     {
-        assertThat(source.waitForReading().isDone()).isTrue();
-        Page page = source.removePage();
-        assertThat(page).isNotNull();
-
         LocalPartitionGenerator partitionGenerator = new LocalPartitionGenerator(createChannelsHashGenerator(TYPES, new int[] {0}, HASH_COMPILER), partitionCount);
-        for (int position = 0; position < page.getPositionCount(); position++) {
-            assertThat(partitionGenerator.getPartition(page, position)).isEqualTo(partition);
-        }
+        int[] positions = range(0, inputPage.getPositionCount())
+                .filter(position -> partitionGenerator.getPartition(inputPage, position) == partition)
+                .toArray();
+        assertRemovePage(source, inputPage.copyPositions(positions, 0, positions.length));
     }
 
     private static void assertSinkCanWrite(LocalExchangeSink sink)
