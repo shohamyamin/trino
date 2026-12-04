@@ -38,6 +38,7 @@ import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.assertions.RowNumberSymbolMatcher;
 import io.trino.sql.planner.plan.AggregationNode.Step;
+import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode.DistributionType;
 import io.trino.sql.planner.plan.MarkDistinctNode;
@@ -901,6 +902,46 @@ public class TestAddExchangesPlans
                                                                         "partkey", "partkey",
                                                                         "orderkey", "orderkey",
                                                                         "suppkey", "suppkey")))))))))));
+    }
+
+    @Test
+    public void testAggregationPrefersCompositeWindowPartitioning()
+    {
+        // returnflag alone has few distinct values, but partkey provides enough parallelism.
+        assertDistributedPlan(
+                """
+                SELECT sum(count(*)) OVER (PARTITION BY returnflag, partkey)
+                FROM lineitem
+                GROUP BY returnflag, partkey, suppkey
+                """,
+                anyTree(exchange(REMOTE, REPARTITION, ImmutableList.of(), ImmutableSet.of("returnflag", "partkey"),
+                        aggregation(
+                                singleGroupingSet("returnflag", "partkey", "suppkey"),
+                                ImmutableMap.of(),
+                                Optional.empty(),
+                                PARTIAL,
+                                tableScan("lineitem", ImmutableMap.of(
+                                        "returnflag", "returnflag",
+                                        "partkey", "partkey",
+                                        "suppkey", "suppkey"))))
+                        .with(ExchangeNode.class, exchange -> exchange.getPartitioningScheme().getPartitioning().getColumns().size() == 2)));
+    }
+
+    @Test
+    public void testAggregationWithUnknownWindowKeyCardinality()
+    {
+        // partkey has high cardinality, but length(comment) has no estimate.
+        assertDistributedPlan(
+                """
+                SELECT sum(count(*)) OVER (PARTITION BY length(comment), partkey)
+                FROM lineitem
+                GROUP BY length(comment), partkey, suppkey
+                """,
+                anyTree(exchange(REMOTE, REPARTITION,
+                        anyTree(exchange(
+                                REMOTE,
+                                REPARTITION,
+                                anyTree(tableScan("lineitem")))))));
     }
 
     @Test

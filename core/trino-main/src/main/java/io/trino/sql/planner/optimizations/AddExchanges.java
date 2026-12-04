@@ -291,7 +291,12 @@ public class AddExchanges
                 // parent wants to be partitioned by at least one different column
                 return Optional.empty();
             }
-            double parentPartitioningNDV = getMinDistinctValueCountEstimate(statsProvider.getStats(node), parentPreferredPartitioningColumns);
+            // The number of distinct tuples is at least the largest number of distinct values in any one column.
+            PlanNodeStatsEstimate stats = statsProvider.getStats(node);
+            double parentPartitioningNDV = parentPreferredPartitioningColumns.stream()
+                    .mapToDouble(column -> stats.getSymbolStatistics(column).getDistinctValuesCount())
+                    .max()
+                    .orElseThrow();
             if (Double.isNaN(parentPartitioningNDV)) {
                 // unknown estimate, fallback to partitioning by all grouping keys
                 return Optional.empty();
@@ -306,22 +311,6 @@ public class AddExchanges
             }
             List<Symbol> newGroupingKeys = ImmutableList.copyOf(parentPreferredPartitioningColumns);
             return Optional.of(newGroupingKeys);
-        }
-
-        private static double getMinDistinctValueCountEstimate(PlanNodeStatsEstimate nodeStatsEstimate, Set<Symbol> groupingKeys)
-        {
-            double min = Double.NaN;
-            for (Symbol groupingKey : groupingKeys) {
-                double distinctValuesCount = nodeStatsEstimate.getSymbolStatistics(groupingKey).getDistinctValuesCount();
-                if (Double.isNaN(distinctValuesCount)) {
-                    return Double.NaN;
-                }
-                if (Double.isNaN(min) || distinctValuesCount < min) {
-                    min = distinctValuesCount;
-                }
-            }
-
-            return min;
         }
 
         @Override
