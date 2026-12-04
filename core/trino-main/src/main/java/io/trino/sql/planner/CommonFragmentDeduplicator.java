@@ -569,6 +569,10 @@ public final class CommonFragmentDeduplicator
 
         private boolean nodes(PlanNode left, PlanNode right, SymbolMapping mapping)
         {
+            if (!(left instanceof FilterNode) && !(right instanceof FilterNode)) {
+                return nodesWithoutExternalDynamicFilters(left, right, mapping);
+            }
+
             // filters on dynamic filters produced outside the subtree are removed from the kept copy,
             // unless every copy consumes the same dynamic filter in the same place
             List<FilterNode> leftFilters = new ArrayList<>();
@@ -590,11 +594,16 @@ public final class CommonFragmentDeduplicator
 
         private boolean nodesWithoutExternalDynamicFilters(PlanNode left, PlanNode right, SymbolMapping mapping)
         {
-            if (left.getClass() != right.getClass() || left.getSources().size() != right.getSources().size()) {
+            if (left.getClass() != right.getClass()) {
                 return false;
             }
-            for (int i = 0; i < left.getSources().size(); i++) {
-                if (!nodes(left.getSources().get(i), right.getSources().get(i), mapping)) {
+            List<PlanNode> leftSources = left.getSources();
+            List<PlanNode> rightSources = right.getSources();
+            if (leftSources.size() != rightSources.size()) {
+                return false;
+            }
+            for (int i = 0; i < leftSources.size(); i++) {
+                if (!nodes(leftSources.get(i), rightSources.get(i), mapping)) {
                     return false;
                 }
             }
