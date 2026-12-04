@@ -2289,8 +2289,8 @@ class StatementAnalyzer
             TableSchema tableSchema = metadata.getTableSchema(session, tableHandle.get());
             Map<String, ColumnHandle> columnHandles = metadata.getColumnHandles(session, tableHandle.get());
 
-            ImmutableList.Builder<Field> fields = ImmutableList.builder();
-            fields.addAll(analyzeTableOutputFields(table, targetTableName, tableSchema, columnHandles));
+            List<Field> tableFields = analyzeTableOutputFields(table, targetTableName, tableSchema, columnHandles);
+            List<Field> outputFields = tableFields;
 
             boolean addRowIdColumn = updateKind.isPresent();
 
@@ -2299,16 +2299,14 @@ class StatementAnalyzer
                 ColumnHandle rowIdColumnHandle = metadata.getMergeRowIdColumnHandle(session, tableHandle.get());
                 Type type = metadata.getColumnMetadata(session, tableHandle.get(), rowIdColumnHandle).getType();
                 Field field = Field.newUnqualified(Optional.empty(), type);
-                fields.add(field);
+                outputFields = ImmutableList.<Field>builder().addAll(tableFields).add(field).build();
                 analysis.setColumn(field, rowIdColumnHandle);
             }
-
-            List<Field> outputFields = fields.build();
 
             Scope accessControlScope = Scope.builder()
                     .withRelationType(RelationId.anonymous(), new RelationType(outputFields))
                     .build();
-            analyzeFiltersAndMasks(table, targetTableName, new RelationType(outputFields), accessControlScope);
+            analyzeFiltersAndMasks(table, targetTableName, tableFields, tableSchema.columns(), accessControlScope);
             analysis.registerTable(table, tableHandle, targetTableName, getBranchName(table), session.getIdentity().getUser(), accessControlScope, Optional.empty());
 
             Scope tableScope = createAndAssignScope(table, scope, outputFields);
@@ -2389,22 +2387,21 @@ class StatementAnalyzer
                             .build());
                 });
             }
-            List<Field> fields = fieldBuilder.build();
-            List<ColumnSchema> columnSchemas = columnSchemaBuilder.build();
+            analyzeFiltersAndMasks(table, name, fieldBuilder.build(), columnSchemaBuilder.build(), accessControlScope);
+        }
 
+        private void analyzeFiltersAndMasks(Table table, QualifiedObjectName name, List<Field> fields, List<ColumnSchema> columnSchemas, Scope accessControlScope)
+        {
             Map<ColumnSchema, ViewExpression> masks = accessControl.getColumnMasks(session.toSecurityContext(), name, columnSchemas);
 
-            for (Field field : fields) {
-                ColumnSchema columnSchema = ColumnSchema.builder()
-                        .setName(field.getName().orElseThrow())
-                        .setType(field.getType())
-                        .setHidden(field.isHidden())
-                        .build();
-                Optional.ofNullable(masks.get(columnSchema)).ifPresent(mask -> {
-                    if (checkCanSelectFromColumn(name, getBranchName(table), columnSchema.getName())) {
-                        analyzeColumnMask(session.getIdentity().getUser(), table, name, field, accessControlScope, mask);
+            if (!masks.isEmpty()) {
+                for (int index = 0; index < columnSchemas.size(); index++) {
+                    ColumnSchema column = columnSchemas.get(index);
+                    ViewExpression mask = masks.get(column);
+                    if (mask != null && checkCanSelectFromColumn(name, getBranchName(table), column.getName())) {
+                        analyzeColumnMask(session.getIdentity().getUser(), table, name, fields.get(index), accessControlScope, mask);
                     }
-                });
+                }
             }
 
             accessControl.getRowFilters(session.toSecurityContext(), name)
