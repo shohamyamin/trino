@@ -168,11 +168,12 @@ public final class CommonFragmentDeduplicator
         Map<PlanFragmentId, Set<DynamicFilterId>> allowedDynamicFilters = new HashMap<>();
         for (Map.Entry<PlanFragmentId, List<PlanFragmentId>> entry : consumers.entrySet()) {
             if (entry.getValue().size() > 1) {
+                SubPlan shared = subPlans.get(entry.getKey());
                 Set<DynamicFilterId> allowed = ImmutableSet.<DynamicFilterId>builder()
-                        .addAll(producedDynamicFilters.get(entry.getKey()))
+                        .addAll(getProducedDynamicFilters(shared))
                         .addAll(commonDynamicFilters.getOrDefault(entry.getKey(), ImmutableSet.of()))
                         .build();
-                restrictDynamicFilters(subPlans.get(entry.getKey()), allowed, allowedDynamicFilters);
+                restrictDynamicFilters(shared, allowed, allowedDynamicFilters);
             }
         }
 
@@ -184,12 +185,9 @@ public final class CommonFragmentDeduplicator
         PlanFragmentId id = subPlan.getFragment().getId();
         subPlans.put(id, subPlan);
         parent.ifPresent(parentId -> parents.put(id, parentId));
-        Set<DynamicFilterId> produced = new HashSet<>(producedDynamicFilters(subPlan.getFragment().getRoot()));
         for (SubPlan child : subPlan.getChildren()) {
             index(child, Optional.of(id));
-            produced.addAll(producedDynamicFilters.get(child.getFragment().getId()));
         }
-        producedDynamicFilters.put(id, produced);
     }
 
     /**
@@ -277,21 +275,37 @@ public final class CommonFragmentDeduplicator
         return estimate == null ? NaN : estimate.getOutputRowCount();
     }
 
-    private static Set<DynamicFilterId> producedDynamicFilters(PlanNode root)
+    private Set<DynamicFilterId> getProducedDynamicFilters(SubPlan subPlan)
     {
-        ImmutableSet.Builder<DynamicFilterId> result = ImmutableSet.builder();
-        for (PlanNode node : PlanNodeSearcher.searchFrom(root).findAll()) {
-            if (node instanceof JoinNode join) {
-                result.addAll(join.getDynamicFilters().keySet());
-            }
-            else if (node instanceof SemiJoinNode semiJoin) {
-                semiJoin.getDynamicFilterId().ifPresent(result::add);
-            }
-            else if (node instanceof DynamicFilterSourceNode source) {
-                result.addAll(source.getDynamicFilters().keySet());
-            }
+        PlanFragmentId id = subPlan.getFragment().getId();
+        Set<DynamicFilterId> cached = producedDynamicFilters.get(id);
+        if (cached != null) {
+            return cached;
         }
-        return result.build();
+        ImmutableSet.Builder<DynamicFilterId> result = ImmutableSet.builder();
+        collectProducedDynamicFilters(subPlan.getFragment().getRoot(), result);
+        for (SubPlan child : subPlan.getChildren()) {
+            result.addAll(getProducedDynamicFilters(child));
+        }
+        Set<DynamicFilterId> filters = result.build();
+        producedDynamicFilters.put(id, filters);
+        return filters;
+    }
+
+    private static void collectProducedDynamicFilters(PlanNode node, ImmutableSet.Builder<DynamicFilterId> result)
+    {
+        if (node instanceof JoinNode join) {
+            result.addAll(join.getDynamicFilters().keySet());
+        }
+        else if (node instanceof SemiJoinNode semiJoin) {
+            semiJoin.getDynamicFilterId().ifPresent(result::add);
+        }
+        else if (node instanceof DynamicFilterSourceNode source) {
+            result.addAll(source.getDynamicFilters().keySet());
+        }
+        for (PlanNode child : node.getSources()) {
+            collectProducedDynamicFilters(child, result);
+        }
     }
 
     private boolean isEligible(SubPlan subPlan)
@@ -494,8 +508,8 @@ public final class CommonFragmentDeduplicator
         {
             this.left = left;
             this.right = right;
-            this.leftProduced = producedDynamicFilters.get(left.getFragment().getId());
-            this.rightProduced = producedDynamicFilters.get(right.getFragment().getId());
+            this.leftProduced = getProducedDynamicFilters(left);
+            this.rightProduced = getProducedDynamicFilters(right);
         }
 
         Set<DynamicFilterId> getCommonExternalDynamicFilters()
