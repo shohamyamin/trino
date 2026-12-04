@@ -86,7 +86,7 @@ public class OpaHighLevelClient
 
     public boolean queryOpa(OpaQueryInput input)
     {
-        return opaHttpClient.consumeOpaResponse(opaHttpClient.submitOpaRequest(input, opaPolicyUri, queryResultCodec)).result();
+        return opaHttpClient.queryOpa(input, opaPolicyUri, queryResultCodec).result();
     }
 
     private boolean queryOpaWithSimpleAction(OpaQueryContext context, String operation)
@@ -152,7 +152,7 @@ public class OpaHighLevelClient
                         .resource(OpaQueryInputResource.builder().table(new TrinoTable(table)).build())
                         .build());
         return opaRowFiltersUri
-                .map(uri -> opaHttpClient.consumeOpaResponse(opaHttpClient.submitOpaRequest(queryInput, uri, rowFiltersQueryResultCodec)).result())
+                .map(uri -> opaHttpClient.queryOpa(queryInput, uri, rowFiltersQueryResultCodec).result())
                 .orElse(ImmutableList.of());
     }
 
@@ -179,7 +179,7 @@ public class OpaHighLevelClient
                 .operation("GetColumnMask")
                 .filterResources(columns.stream().map(column -> OpaQueryInputResource.builder().column(new TrinoColumn(table, column.getName(), column.getType())).build()).collect(toImmutableList()))
                 .build());
-        OpaBatchColumnMaskQueryResult result = opaHttpClient.consumeOpaResponse(opaHttpClient.submitOpaRequest(input, uri, batchColumnMaskQueryResultCodec));
+        OpaBatchColumnMaskQueryResult result = opaHttpClient.queryOpa(input, uri, batchColumnMaskQueryResultCodec);
 
         return result.result().stream()
                 .collect(toImmutableMap(item -> columns.get(item.index()), OpaBatchColumnMaskQueryResult.OpaBatchColumnMaskQueryResultItem::viewExpression));

@@ -20,7 +20,7 @@ import com.google.common.util.concurrent.FluentFuture;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
-import io.airlift.http.client.FullJsonResponseHandler;
+import io.airlift.http.client.FullJsonResponseHandler.JsonResponse;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.HttpStatus;
 import io.airlift.http.client.JsonBodyGenerator;
@@ -82,7 +82,12 @@ public class OpaHttpClient
         this.logResponses = config.getLogResponses();
     }
 
-    public <T> FluentFuture<T> submitOpaRequest(OpaQueryInput input, URI uri, JsonCodec<T> deserializer)
+    public <T> T queryOpa(OpaQueryInput input, URI uri, JsonCodec<T> deserializer)
+    {
+        return parseOpaResponse(consumeOpaResponse(submitOpaRequest(input, uri, deserializer)), uri);
+    }
+
+    private <T> ListenableFuture<JsonResponse<T>> submitOpaRequest(OpaQueryInput input, URI uri, JsonCodec<T> deserializer)
     {
         Request request;
         JsonBodyGenerator<OpaQuery> requestBodyGenerator;
@@ -105,11 +110,10 @@ public class OpaHttpClient
                     new String(requestBodyGenerator.getBody(), UTF_8),
                     request.getHeaders());
         }
-        return FluentFuture.from(httpClient.executeAsync(request, createFullJsonResponseHandler(deserializer)))
-                .transform(response -> parseOpaResponse(response, uri), executor);
+        return httpClient.executeAsync(request, createFullJsonResponseHandler(deserializer));
     }
 
-    public <T> T consumeOpaResponse(ListenableFuture<T> opaResponseFuture)
+    private <T> T consumeOpaResponse(ListenableFuture<T> opaResponseFuture)
     {
         try {
             return opaResponseFuture.get();
@@ -179,7 +183,7 @@ public class OpaHttpClient
                 .collect(toImmutableMap(Entry::getKey, Entry::getValue));
     }
 
-    private <T> T parseOpaResponse(FullJsonResponseHandler.JsonResponse<T> response, URI uri)
+    private <T> T parseOpaResponse(JsonResponse<T> response, URI uri)
     {
         int statusCode = response.getStatusCode();
         String uriString = uri.toString();
@@ -213,8 +217,8 @@ public class OpaHttpClient
             return ImmutableList.of();
         }
         List<FluentFuture<Optional<X>>> allFutures = items.stream()
-                .map(item -> submitOpaRequest(requestBuilder.apply(item), uri, deserializer)
-                        .transform(result -> parser.apply(item, result), executor))
+                .map(item -> FluentFuture.from(submitOpaRequest(requestBuilder.apply(item), uri, deserializer))
+                        .transform(response -> parser.apply(item, parseOpaResponse(response, uri)), executor))
                 .collect(toImmutableList());
         return consumeOpaResponse(
                 Futures.whenAllComplete(allFutures).call(
