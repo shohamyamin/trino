@@ -84,9 +84,10 @@ public class CompressingEncryptingPageSerializer
     @Override
     public Slice serialize(Page page)
     {
-        output.startPage(page.getPositionCount(), toIntExact(page.getSizeInBytes()));
+        int sizeInBytes = toIntExact(page.getSizeInBytes());
+        output.startPage(page.getPositionCount(), sizeInBytes);
         writeRawPage(page, output, blockEncodingSerde);
-        SerializedPage serializedPage = output.closePage();
+        SerializedPage serializedPage = output.closePage(sizeInBytes);
         inputBytes += serializedPage.uncompressedSize();
         outputBytes += serializedPage.compressedSize();
         return serializedPage.slice();
@@ -122,6 +123,9 @@ public class CompressingEncryptingPageSerializer
         private static final int ENCRYPTION_KEY_RETAINED_SIZE = toIntExact(instanceSize(SecretKeySpec.class) + sizeOfByteArray(256 / 8));
 
         private static final double MINIMUM_COMPRESSION_RATIO = 0.8;
+        private static final float DEFAULT_SIZE_RATIO = 1.2f;
+        private static final int MIN_ADAPTIVE_PAGE_SIZE = 1024;
+        private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
 
         private final Optional<Compressor> compressor;
         private final Optional<SecretKey> encryptionKey;
@@ -131,6 +135,8 @@ public class CompressingEncryptingPageSerializer
         private final boolean hasBlockBuffer;
         private final int blockSizeInBytes;
         private int uncompressedSize;
+        private float lastSizeRatio = DEFAULT_SIZE_RATIO;
+        private float previousSizeRatio = DEFAULT_SIZE_RATIO;
 
         private SerializedPageOutput(
                 Optional<Compressor> compressor,
@@ -166,7 +172,13 @@ public class CompressingEncryptingPageSerializer
 
         public void startPage(int positionCount, int sizeInBytes)
         {
-            WriteBuffer buffer = new WriteBuffer(round(sizeInBytes * 1.2f) + SERIALIZED_PAGE_HEADER_SIZE);
+            int capacity = round(sizeInBytes * DEFAULT_SIZE_RATIO);
+            // Compression and encryption can need more writable space than the final encoded size.
+            if (!hasBlockBuffer && sizeInBytes >= MIN_ADAPTIVE_PAGE_SIZE) {
+                // Use the larger of the last two estimates so alternating encodings don't repeatedly underallocate.
+                capacity = max(MIN_ADAPTIVE_PAGE_SIZE, round(sizeInBytes * max(lastSizeRatio, previousSizeRatio)));
+            }
+            WriteBuffer buffer = new WriteBuffer(min(capacity, MAX_ARRAY_SIZE - SERIALIZED_PAGE_HEADER_SIZE) + SERIALIZED_PAGE_HEADER_SIZE);
             buffer.writeInt(positionCount);
             // leave space for uncompressed and compressed sizes
             buffer.skip(Integer.BYTES * 2);
@@ -346,7 +358,7 @@ public class CompressingEncryptingPageSerializer
             uncompressedSize += length * Double.BYTES;
         }
 
-        public SerializedPage closePage()
+        public SerializedPage closePage(int sizeInBytes)
         {
             compress();
             encrypt();
@@ -354,6 +366,13 @@ public class CompressingEncryptingPageSerializer
             WriteBuffer pageBuffer = buffers[buffers.length - 1];
             int serializedPageSize = pageBuffer.getPosition();
             int compressedSize = serializedPageSize - SERIALIZED_PAGE_HEADER_SIZE;
+            if (!hasBlockBuffer) {
+                previousSizeRatio = lastSizeRatio;
+                // Keep some headroom for variation between pages. Small pages are dominated by encoding headers.
+                lastSizeRatio = sizeInBytes < MIN_ADAPTIVE_PAGE_SIZE
+                        ? DEFAULT_SIZE_RATIO
+                        : min(DEFAULT_SIZE_RATIO, 1.05f * uncompressedSize / sizeInBytes);
+            }
             Slice slice = pageBuffer.getSlice();
             slice.setInt(SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET, uncompressedSize);
             slice.setInt(SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET, compressedSize);

@@ -26,6 +26,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.Type;
 import io.trino.tpch.LineItem;
@@ -219,6 +220,32 @@ public class TestPagesSerde
                 generatePage(types, 20, iterator),
                 generatePage(types, 3000, iterator));
         testRoundTrip(types, pages);
+    }
+
+    @Test
+    public void testUncompressedPageBufferSizing()
+    {
+        List<Type> types = ImmutableList.of(BIGINT);
+        Page page = generatePage(types, 4096, new LineItemGenerator(1, 1, 1).iterator());
+        Page repeated = new Page(RunLengthEncodedBlock.create(page.getBlock(0).getSingleValueBlock(0), page.getPositionCount()));
+        PagesSerdeFactory serdeFactory = new PagesSerdeFactory(blockEncodingSerde, NONE);
+        PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
+        PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
+
+        Slice first = serializer.serialize(page);
+        assertPageEquals(types, deserializer.deserialize(serializer.serialize(page)), page);
+        Slice steady = serializer.serialize(page);
+        assertThat(steady.getRetainedSize()).isLessThan(first.getRetainedSize());
+
+        // Same logical size, very different wire sizes. Recover after a change, then handle alternation.
+        for (Page next : ImmutableList.of(repeated, repeated, page, repeated)) {
+            assertPageEquals(types, deserializer.deserialize(serializer.serialize(next)), next);
+        }
+        Slice alternating = serializer.serialize(page);
+        assertThat(alternating.getRetainedSize()).isLessThanOrEqualTo(first.getRetainedSize());
+        for (Slice serialized : ImmutableList.of(first, steady, alternating)) {
+            assertPageEquals(types, deserializer.deserialize(serialized), page);
+        }
     }
 
     @Test
