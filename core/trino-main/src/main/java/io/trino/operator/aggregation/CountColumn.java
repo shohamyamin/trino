@@ -14,7 +14,7 @@
 package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
-import io.trino.operator.aggregation.state.LongState;
+import io.trino.operator.aggregation.state.ColumnCountState;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.function.AggregationFunction;
@@ -41,7 +41,7 @@ public final class CountColumn
     @InputFunction
     @TypeParameter("T")
     public static void input(
-            @AggregationState LongState state,
+            @AggregationState ColumnCountState state,
             @BlockPosition @SqlType("T") ValueBlock block,
             @BlockIndex int position)
     {
@@ -49,13 +49,13 @@ public final class CountColumn
     }
 
     @CombineFunction
-    public static void combine(@AggregationState LongState state, LongState otherState)
+    public static void combine(@AggregationState ColumnCountState state, ColumnCountState otherState)
     {
         state.setValue(state.getValue() + otherState.getValue());
     }
 
     @OutputFunction("BIGINT")
-    public static void output(@AggregationState LongState state, BlockBuilder out)
+    public static void output(@AggregationState ColumnCountState state, BlockBuilder out)
     {
         BIGINT.writeLong(out, state.getValue());
     }
