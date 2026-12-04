@@ -17,8 +17,11 @@ import com.google.common.collect.ImmutableList;
 import io.trino.parquet.ParquetEncoding;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.reader.SimpleSliceInputStream;
+import io.trino.parquet.reader.flat.DictionaryDecoder;
 import org.apache.parquet.column.values.ValuesReader;
 import org.apache.parquet.column.values.ValuesWriter;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.List;
@@ -27,6 +30,7 @@ import java.util.Random;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.parquet.ParquetEncoding.DELTA_BINARY_PACKED;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
@@ -44,6 +48,25 @@ public final class TestIntValueDecoders
         extends AbstractValueDecodersTest
 {
     private static final List<ParquetEncoding> ENCODINGS = ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED);
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDictionaryReadIntoPopulatedRange(boolean vectorized)
+    {
+        DictionaryDecoder<int[]> decoder = new DictionaryDecoder<>(new int[] {37, -23}, INT_ADAPTER, 2, true, vectorized);
+        // Two groups of eight 1-bit IDs: eight zeros followed by eight ones.
+        decoder.init(new SimpleSliceInputStream(wrappedBuffer(new byte[] {1, 5, 0, (byte) 0xFF})));
+        int[] values = new int[15];
+        Arrays.fill(values, 11);
+        decoder.skip(3);
+        decoder.read(values, 1, 13);
+        assertThat(values).containsExactly(11, 37, 37, 37, 37, 37, -23, -23, -23, -23, -23, -23, -23, -23, 11);
+
+        // A page may use zero bits even when the dictionary has more than one entry.
+        decoder.init(new SimpleSliceInputStream(wrappedBuffer(new byte[] {0, 3})));
+        decoder.read(values, 6, 8);
+        assertThat(values).containsExactly(11, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 11);
+    }
 
     @Override
     protected Object[][] tests()

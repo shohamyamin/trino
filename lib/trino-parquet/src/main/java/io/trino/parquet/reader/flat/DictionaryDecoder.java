@@ -20,6 +20,7 @@ import io.trino.parquet.reader.decoders.ValueDecoder;
 import io.trino.spi.block.Block;
 import jakarta.annotation.Nullable;
 
+import static io.trino.parquet.reader.flat.IntColumnAdapter.INT_ADAPTER;
 import static java.util.Objects.requireNonNull;
 
 public final class DictionaryDecoder<T>
@@ -33,6 +34,7 @@ public final class DictionaryDecoder<T>
     private final long retainedSizeInBytes;
 
     private ValueDecoder<int[]> dictionaryIdsReader;
+    private boolean decodeIdsInPlace;
     @Nullable
     private Block dictionaryBlock;
 
@@ -50,6 +52,8 @@ public final class DictionaryDecoder<T>
     public void init(SimpleSliceInputStream input)
     {
         int bitWidth = input.readByte();
+        // Zero-bit unpackers leave their output untouched and rely on a zero-initialized array.
+        decodeIdsInPlace = columnAdapter == INT_ADAPTER && bitWidth != 0;
         dictionaryIdsReader = new RleBitPackingHybridDecoder(bitWidth, vectorizedDecodingEnabled);
         dictionaryIdsReader.init(input);
     }
@@ -57,6 +61,16 @@ public final class DictionaryDecoder<T>
     @Override
     public void read(T values, int offset, int length)
     {
+        if (decodeIdsInPlace) {
+            int[] output = (int[]) values;
+            int[] intDictionary = (int[]) dictionary;
+            dictionaryIdsReader.read(output, offset, length);
+            for (int i = offset; i < offset + length; i++) {
+                output[i] = intDictionary[output[i]];
+            }
+            return;
+        }
+
         int[] ids = new int[length];
         dictionaryIdsReader.read(ids, 0, length);
         columnAdapter.decodeDictionaryIds(values, offset, length, ids, dictionary);
