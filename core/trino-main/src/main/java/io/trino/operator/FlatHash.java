@@ -236,15 +236,7 @@ public final class FlatHash
     public int getIfPresent(Block[] blocks, int position)
     {
         long hash = flatHashStrategy.hash(blocks, position);
-        int index = getIndex(blocks, position, hash);
-        if (index >= 0) {
-            int groupId = groupIdsByHash[index];
-            if (groupId < 0) {
-                throw new IllegalStateException("groupId out of range");
-            }
-            return groupId;
-        }
-        return -1;
+        return max(findGroupIdOrEmptyBucket(blocks, position, hash), -1);
     }
 
     @Override
@@ -256,24 +248,20 @@ public final class FlatHash
 
     public int putIfAbsent(Block[] blocks, int position, long hash)
     {
-        int index = getIndex(blocks, position, hash);
-        if (index >= 0) {
-            int groupId = groupIdsByHash[index];
-            if (groupId < 0) {
-                throw new IllegalStateException("groupId out of range");
-            }
-            return groupId;
+        int result = findGroupIdOrEmptyBucket(blocks, position, hash);
+        if (result >= 0) {
+            return result;
         }
 
-        index = -index - 1;
-        int groupId = addNewGroup(index, blocks, position, hash);
+        int groupId = addNewGroup(-result - 1, blocks, position, hash);
         if (nextGroupId >= maxFill) {
             rehash(0);
         }
         return groupId;
     }
 
-    private int getIndex(Block[] blocks, int position, long hash)
+    // Returns the matching group ID, or -(bucket + 1) for the first available bucket.
+    private int findGroupIdOrEmptyBucket(Block[] blocks, int position, long hash)
     {
         checkState(!isReleasingOutput(), "already releasing output");
         byte hashPrefix = (byte) ((hash & 0x7F) | 0x80);
@@ -285,9 +273,9 @@ public final class FlatHash
         while (true) {
             final long controlVector = (long) LONG_HANDLE.get(control, bucket);
 
-            int matchIndex = matchInVector(blocks, position, hash, bucket, repeated, controlVector);
-            if (matchIndex >= 0) {
-                return matchIndex;
+            int groupId = matchInVector(blocks, position, hash, bucket, repeated, controlVector);
+            if (groupId >= 0) {
+                return groupId;
             }
 
             int emptyIndex = findEmptyInVector(controlVector, bucket);
@@ -307,7 +295,7 @@ public final class FlatHash
             int index = bucket(vectorStartBucket + (Long.numberOfTrailingZeros(controlMatches) >>> 3));
             int groupId = groupIdsByHash[index];
             if (valueIdentical(groupId, blocks, position, hash)) {
-                return index;
+                return groupId;
             }
 
             controlMatches = controlMatches & (controlMatches - 1);
@@ -417,7 +405,7 @@ public final class FlatHash
             byte hashPrefix = (byte) ((hash & 0x7F) | 0x80);
             int bucket = bucket((int) (hash >> 7));
 
-            // getIndex is not used here because values in a rehash are always distinct
+            // Values in a rehash are always distinct, so there is no need to compare keys.
             int step = 1;
             while (true) {
                 final long controlVector = (long) LONG_HANDLE.get(control, bucket);
