@@ -100,8 +100,6 @@ public final class CommonFragmentDeduplicator
 
     // duplicate fragment -> kept fragment
     private final Map<PlanFragmentId, PlanFragmentId> replacements = new HashMap<>();
-    // kept fragment -> fragments consuming it
-    private final Map<PlanFragmentId, List<PlanFragmentId>> consumers = new HashMap<>();
     // kept fragment -> dynamic filters produced outside of it that every copy consumes in the same place
     private final Map<PlanFragmentId, Set<DynamicFilterId>> commonDynamicFilters = new HashMap<>();
 
@@ -150,12 +148,10 @@ public final class CommonFragmentDeduplicator
             if (equivalent.isPresent()) {
                 PlanFragmentId keptId = equivalent.get().getFragment().getId();
                 replacements.put(currentId, keptId);
-                consumers.get(keptId).add(parents.get(currentId));
                 continue;
             }
             if (eligible) {
                 candidates.computeIfAbsent(fingerprint(currentId), _ -> new ArrayList<>()).add(current);
-                consumers.computeIfAbsent(currentId, _ -> new ArrayList<>()).add(parents.get(currentId));
             }
             queue.addAll(current.getChildren());
         }
@@ -166,14 +162,12 @@ public final class CommonFragmentDeduplicator
 
         // dynamic filters allowed in each fragment of a shared subtree
         Map<PlanFragmentId, Set<DynamicFilterId>> allowedDynamicFilters = new HashMap<>();
-        for (Map.Entry<PlanFragmentId, List<PlanFragmentId>> entry : consumers.entrySet()) {
-            if (entry.getValue().size() > 1) {
-                Set<DynamicFilterId> allowed = ImmutableSet.<DynamicFilterId>builder()
-                        .addAll(producedDynamicFilters.get(entry.getKey()))
-                        .addAll(commonDynamicFilters.getOrDefault(entry.getKey(), ImmutableSet.of()))
-                        .build();
-                restrictDynamicFilters(subPlans.get(entry.getKey()), allowed, allowedDynamicFilters);
-            }
+        for (Map.Entry<PlanFragmentId, Set<DynamicFilterId>> entry : commonDynamicFilters.entrySet()) {
+            Set<DynamicFilterId> allowed = ImmutableSet.<DynamicFilterId>builder()
+                    .addAll(producedDynamicFilters.get(entry.getKey()))
+                    .addAll(entry.getValue())
+                    .build();
+            restrictDynamicFilters(subPlans.get(entry.getKey()), allowed, allowedDynamicFilters);
         }
 
         return rebuild(root, allowedDynamicFilters, new HashMap<>());
@@ -339,14 +333,9 @@ public final class CommonFragmentDeduplicator
             // the same remote source would read the shared fragment twice
             return false;
         }
-        for (PlanFragmentId consumerId : consumers.get(candidateId)) {
-            PlanFragment consumer = subPlans.get(consumerId).getFragment();
-            // consumers must agree on how the shared output is partitioned
-            if (!consumer.getPartitioning().equals(parent.getPartitioning()) || !consumer.getPartitionCount().equals(parent.getPartitionCount())) {
-                return false;
-            }
-        }
-        return true;
+        // Every consumer must match the partitioning of the original parent.
+        PlanFragment originalParent = subPlans.get(parents.get(candidateId)).getFragment();
+        return originalParent.getPartitioning().equals(parent.getPartitioning()) && originalParent.getPartitionCount().equals(parent.getPartitionCount());
     }
 
     private boolean isReadOnProbeSide(SubPlan subPlan)
