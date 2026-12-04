@@ -15,7 +15,16 @@ package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.SqlAggregationFunction;
 import io.trino.plugin.tpch.TpchConnectorFactory;
+import io.trino.spi.function.AggregationFunctionMetadata;
+import io.trino.spi.function.FunctionMetadata;
+import io.trino.spi.function.Signature;
+import io.trino.spi.type.FunctionType;
+import io.trino.sql.planner.plan.AggregationNode;
+import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.WindowNode;
 import io.trino.testing.PlanTester;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
@@ -23,12 +32,16 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import java.util.List;
+
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.execution.warnings.WarningCollector.NOOP;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.LogicalPlanner.Stage.OPTIMIZED_AND_VALIDATED;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,6 +70,21 @@ public class TestCommonFragmentDeduplicator
                 .build();
         planTester = PlanTester.create(session);
         planTester.createCatalog(TEST_CATALOG_NAME, new TpchConnectorFactory(), ImmutableMap.of());
+        planTester.addFunctions(new InternalFunctionBundle(
+                planningAggregation(FunctionMetadata.aggregateBuilder("volatile_agg")
+                        .signature(Signature.builder().argumentType(BIGINT).returnType(BIGINT).build())
+                        .description("")
+                        .nondeterministic()
+                        .build()),
+                planningAggregation(FunctionMetadata.aggregateBuilder("lambda_agg")
+                        .signature(Signature.builder().argumentType(BIGINT).argumentType(new FunctionType(List.of(), BIGINT)).returnType(BIGINT).build())
+                        .description("")
+                        .build())));
+    }
+
+    private static SqlAggregationFunction planningAggregation(FunctionMetadata functionMetadata)
+    {
+        return new SqlAggregationFunction(functionMetadata, AggregationFunctionMetadata.builder().intermediateType(BIGINT).build()) {};
     }
 
     @AfterAll
@@ -80,15 +108,68 @@ public class TestCommonFragmentDeduplicator
         assertThat(fragmentCount("QUERY", true)).isEqualTo(fragmentCount("QUERY", false));
     }
 
+    @Test
+    public void testNonDeterministicAggregationArgument()
+    {
+        assertNotShared(
+                """
+                WITH t AS (SELECT lambda_agg(orderkey, () -> random(BIGINT '2')) v FROM orders GROUP BY custkey)
+                SELECT a.v FROM t a JOIN t b ON a.v = b.v
+                """,
+                AggregationNode.class);
+    }
+
+    @Test
+    public void testNonDeterministicAggregateFunction()
+    {
+        assertNotShared(
+                """
+                WITH t AS (SELECT volatile_agg(orderkey) v FROM orders GROUP BY custkey)
+                SELECT a.v FROM t a JOIN t b ON a.v = b.v
+                """,
+                AggregationNode.class);
+    }
+
+    @Test
+    public void testNonDeterministicWindowFunction()
+    {
+        // The limit gives the fragment containing the window a known output size so it is eligible for sharing.
+        assertNotShared(
+                """
+                WITH t AS (SELECT volatile_agg(orderkey) OVER (PARTITION BY custkey) AS v FROM orders LIMIT 10)
+                SELECT a.v FROM t a JOIN t b ON a.v = b.v
+                """,
+                WindowNode.class);
+    }
+
+    private void assertNotShared(@Language("SQL") String sql, Class<? extends PlanNode> nodeType)
+    {
+        int original = nodeCount(sql, false, nodeType);
+        assertThat(original).isGreaterThanOrEqualTo(2);
+        assertThat(nodeCount(sql, true, nodeType)).isEqualTo(original);
+    }
+
+    private int nodeCount(@Language("SQL") String sql, boolean share, Class<? extends PlanNode> nodeType)
+    {
+        return fragments(sql, "NONE", share).stream()
+                .mapToInt(fragment -> searchFrom(fragment.getRoot()).where(nodeType::isInstance).count())
+                .sum();
+    }
+
     private int fragmentCount(String retryPolicy, boolean share)
+    {
+        return fragments(SELF_JOIN, retryPolicy, share).size();
+    }
+
+    private List<PlanFragment> fragments(@Language("SQL") String sql, String retryPolicy, boolean share)
     {
         Session session = Session.builder(planTester.getDefaultSession())
                 .setSystemProperty(RETRY_POLICY, retryPolicy)
                 .setSystemProperty(SHARE_COMMON_FRAGMENTS, Boolean.toString(share))
                 .build();
         return planTester.inTransaction(session, transactionSession -> {
-            Plan plan = planTester.createPlan(transactionSession, SELF_JOIN, planTester.getPlanOptimizers(false), OPTIMIZED_AND_VALIDATED, NOOP, createPlanOptimizersStatsCollector());
-            return planTester.createSubPlans(transactionSession, plan, false).getAllFragments().size();
+            Plan plan = planTester.createPlan(transactionSession, sql, planTester.getPlanOptimizers(false), OPTIMIZED_AND_VALIDATED, NOOP, createPlanOptimizersStatsCollector());
+            return planTester.createSubPlans(transactionSession, plan, false).getAllFragments();
         });
     }
 }

@@ -288,8 +288,9 @@ Compute identical plan fragments once and send their output to all consumers.
 Queries that reference a common table expression several times are planned with
 one copy of the expression per reference. When the copies are identical and
 deterministic, only one of them is executed and its output is read by every
-reference. Dynamic filters that only some of the copies use are not applied to
-the shared copy. Sharing is not applied when
+reference. For aggregate and window calls, both the function and its arguments,
+including lambda bodies, must be deterministic. Dynamic filters that only some
+of the copies use are not applied to the shared copy. Sharing is not applied when
 [fault-tolerant execution](/admin/fault-tolerant-execution) is enabled.
 
 ## `optimizer.share-common-fragments-max-size`

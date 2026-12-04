@@ -865,6 +865,9 @@ public final class CommonFragmentDeduplicator
             Set<Symbol> matched = new HashSet<>();
             for (Map.Entry<Symbol, Aggregation> entry : left.getAggregations().entrySet()) {
                 Aggregation aggregation = mapping.mapper().map(entry.getValue());
+                if (!aggregation.getResolvedFunction().deterministic() || !aggregation.getArguments().stream().allMatch(DeterminismEvaluator::isDeterministic)) {
+                    return false;
+                }
                 Optional<Symbol> rightSymbol = right.getAggregations().entrySet().stream()
                         .filter(rightEntry -> !matched.contains(rightEntry.getKey()) && rightEntry.getValue().equals(aggregation))
                         .map(Map.Entry::getKey)
@@ -927,8 +930,8 @@ public final class CommonFragmentDeduplicator
                     mapped.getPreSortedOrderPrefix() == right.getPreSortedOrderPrefix() &&
                     mapped.getWindowFunctions().equals(right.getWindowFunctions()) &&
                     left.getWindowFunctions().values().stream()
-                            .flatMap(function -> function.getArguments().stream())
-                            .allMatch(DeterminismEvaluator::isDeterministic);
+                            .allMatch(function -> function.getResolvedFunction().deterministic() &&
+                                    function.getArguments().stream().allMatch(DeterminismEvaluator::isDeterministic));
         }
 
         private boolean topNRanking(TopNRankingNode left, TopNRankingNode right, SymbolMapping mapping)
