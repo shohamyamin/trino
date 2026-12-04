@@ -156,11 +156,11 @@ public class JoinProbe
             return joinPositionCache;
         }
 
-        long[] joinPositionCache = new long[positionCount];
         Optional<int[]> nonNullPositions = NullablePositions.getNonNullPositions(nullableBlocks, nullableBlocksCount, positionCount);
         long[] hashes = new long[positionCount];
         if (nonNullPositions.isPresent()) {
             int[] positions = nonNullPositions.get();
+            long[] joinPositionCache = new long[positionCount];
             Arrays.fill(joinPositionCache, -1);
             hashGenerator.hashNonNulls(probePage, positions, hashes);
             lookupSource.getJoinPosition(positions, probePage, page, hashes, joinPositionCache);
@@ -172,9 +172,8 @@ public class JoinProbe
         for (int i = 0; i < positionCount; i++) {
             allPositions[i] = i;
         }
-        lookupSource.getJoinPosition(allPositions, probePage, page, hashes, joinPositionCache);
-
-        return joinPositionCache;
+        lookupSource.getJoinPosition(allPositions, probePage, page, hashes, hashes);
+        return hashes;
     }
 
     private static boolean hasOnlyRleBlocks(Page probePage)

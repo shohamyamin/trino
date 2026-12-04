@@ -31,7 +31,8 @@ public interface LookupSource
 
     /**
      * The `rawHashes` and `result` arrays are global to the entire processed page (thus, the same size),
-     * while the `positions` array may hold any number of selected positions from this page
+     * while the `positions` array may hold any number of selected positions from this page.
+     * If the positions are distinct, the result may overwrite the raw hashes in place.
      */
     default void getJoinPosition(int[] positions, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
     {
