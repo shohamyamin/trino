@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -57,6 +58,7 @@ public class PartitionedOutputBuffer
 
     private final LongAdder totalPagesAdded = new LongAdder();
     private final LongAdder totalRowsAdded = new LongAdder();
+    private final AtomicLong totalBufferedPages = new AtomicLong();
 
     public PartitionedOutputBuffer(
             long taskInstanceId,
@@ -76,7 +78,10 @@ public class PartitionedOutputBuffer
                 maxBufferSize.toBytes(),
                 requireNonNull(memoryContextSupplier, "memoryContextSupplier is null"),
                 requireNonNull(notificationExecutor, "notificationExecutor is null"));
-        this.onPagesReleased = PagesReleasedListener.forOutputBufferMemoryManager(memoryManager);
+        this.onPagesReleased = (releasedPageCount, releasedMemorySizeInBytes) -> {
+            checkState(totalBufferedPages.addAndGet(-releasedPageCount) >= 0);
+            memoryManager.updateMemoryUsage(-releasedMemorySizeInBytes);
+        };
 
         int bufferCount = outputBuffers.getBuffers().size();
         ClientBuffer[] buffers = new ClientBuffer[bufferCount];
@@ -142,12 +147,9 @@ public class PartitionedOutputBuffer
         // always get the state first before any other stats
         BufferState state = stateMachine.getState();
 
-        int totalBufferedPages = 0;
         ImmutableList.Builder<PipelinedBufferInfo> infos = ImmutableList.builderWithExpectedSize(partitions.size());
         for (ClientBuffer partition : partitions) {
-            PipelinedBufferInfo bufferInfo = partition.getInfo();
-            infos.add(bufferInfo);
-            totalBufferedPages += bufferInfo.bufferedPages();
+            infos.add(partition.getInfo());
         }
 
         return new OutputBufferInfo(
@@ -156,7 +158,7 @@ public class PartitionedOutputBuffer
                 state.canAddBuffers(),
                 state.canAddPages(),
                 memoryManager.getBufferedBytes(),
-                totalBufferedPages,
+                totalBufferedPages.get(),
                 totalRowsAdded.sum(),
                 totalPagesAdded.sum(),
                 Optional.of(infos.build()),
@@ -225,6 +227,7 @@ public class PartitionedOutputBuffer
         // update stats
         totalRowsAdded.add(rowCount);
         totalPagesAdded.add(serializedPageReferences.size());
+        totalBufferedPages.addAndGet(serializedPageReferences.size());
 
         // reserve memory
         memoryManager.updateMemoryUsage(bytesAdded);

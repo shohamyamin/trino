@@ -256,20 +256,22 @@ public class TestPartitionedOutputBuffer
         }
         assertQueueState(buffer, FIRST, 5, 0);
         assertQueueState(buffer, SECOND, 5, 0);
+        assertThat(buffer.getInfo().totalBufferedPages()).isEqualTo(5);
 
-        assertBufferResultEquals(TYPES, getBufferResult(buffer, FIRST, 0, sizeOfPages(10), NO_WAIT), bufferResult(0, createPage(0), createPage(1), createPage(2), createPage(3), createPage(4)));
-        buffer.acknowledge(FIRST, 5);
-        assertQueueState(buffer, FIRST, 0, 5);
+        // the first consumer stops early (e.g. LIMIT) while the second still needs the entire partition
+        assertBufferResultEquals(TYPES, getBufferResult(buffer, FIRST, 0, sizeOfPages(1), NO_WAIT), bufferResult(0, createPage(0)));
+        buffer.acknowledge(FIRST, 1);
+        buffer.destroy(FIRST);
         assertQueueState(buffer, SECOND, 5, 0);
-        // pages are retained until all consumers acknowledged them
-        assertThat(buffer.getMemoryManager().getBufferedBytes()).isPositive();
+        assertThat(buffer.getInfo().totalBufferedPages()).isEqualTo(5);
+        assertThat(buffer.getInfo().totalBufferedBytes()).isEqualTo(sizeOfPages(5).toBytes());
 
         assertBufferResultEquals(TYPES, getBufferResult(buffer, SECOND, 0, sizeOfPages(10), NO_WAIT), bufferResult(0, createPage(0), createPage(1), createPage(2), createPage(3), createPage(4)));
         buffer.acknowledge(SECOND, 5);
-        assertThat(buffer.getMemoryManager().getBufferedBytes()).isZero();
+        assertThat(buffer.getInfo().totalBufferedPages()).isZero();
+        assertThat(buffer.getInfo().totalBufferedBytes()).isZero();
 
         buffer.setNoMorePages();
-        buffer.destroy(FIRST);
         assertThat(buffer.getState()).isNotEqualTo(FINISHED);
         buffer.destroy(SECOND);
         assertFinished(buffer);
