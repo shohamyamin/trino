@@ -14,7 +14,6 @@
 package io.trino.operator.aggregation.state;
 
 import io.airlift.slice.Slice;
-import io.airlift.slice.Slices;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.VariableWidthBlock;
@@ -43,7 +42,7 @@ public class LongDecimalWithOverflowStateSerializer
         long overflow = state.getOverflow();
         long[] decimal = state.getDecimalArray();
         int offset = state.getDecimalArrayOffset();
-        Slice buffer = Slices.allocate(Long.BYTES * 3);
+        Slice buffer = state.getSerializationBuffer();
         long low = decimal[offset + 1];
         long high = decimal[offset];
         buffer.setLong(0, low);

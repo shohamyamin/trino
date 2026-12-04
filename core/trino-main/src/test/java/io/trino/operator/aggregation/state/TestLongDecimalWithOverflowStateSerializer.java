@@ -13,6 +13,7 @@
  */
 package io.trino.operator.aggregation.state;
 
+import io.trino.operator.aggregation.state.LongDecimalWithOverflowStateFactory.GroupedLongDecimalWithOverflowState;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -71,6 +72,43 @@ public class TestLongDecimalWithOverflowStateSerializer
         LongDecimalWithOverflowState outState = roundTrip(state, 0);
 
         assertThat(outState.isNotNull()).isFalse();
+    }
+
+    @Test
+    public void testSerializingMultipleGroups()
+    {
+        GroupedLongDecimalWithOverflowState state = new GroupedLongDecimalWithOverflowState();
+        state.ensureCapacity(3);
+        state.setGroupId(0);
+        state.setNotNull();
+        state.getDecimalArray()[state.getDecimalArrayOffset()] = -1;
+        state.getDecimalArray()[state.getDecimalArrayOffset() + 1] = -7;
+        state.setOverflow(-2);
+        state.setGroupId(2);
+        state.setNotNull();
+        state.getDecimalArray()[state.getDecimalArrayOffset() + 1] = 17;
+
+        LongDecimalWithOverflowStateSerializer serializer = new LongDecimalWithOverflowStateSerializer();
+        VariableWidthBlockBuilder out = new VariableWidthBlockBuilder(null, 3, 0);
+        long initialSize = state.getEstimatedSize();
+        state.setGroupId(0);
+        serializer.serialize(state, out);
+        long retainedSize = state.getEstimatedSize();
+        assertThat(retainedSize).isGreaterThan(initialSize);
+        state.setGroupId(1);
+        serializer.serialize(state, out);
+        state.setGroupId(2);
+        serializer.serialize(state, out);
+        assertThat(state.getEstimatedSize()).isEqualTo(retainedSize);
+
+        VariableWidthBlock block = out.buildValueBlock();
+        assertThat(block.getSliceLength(0)).isEqualTo(3 * Long.BYTES);
+        assertThat(block.getSlice(0).getLong(0)).isEqualTo(-7);
+        assertThat(block.getSlice(0).getLong(Long.BYTES)).isEqualTo(-1);
+        assertThat(block.getSlice(0).getLong(2 * Long.BYTES)).isEqualTo(-2);
+        assertThat(block.isNull(1)).isTrue();
+        assertThat(block.getSliceLength(2)).isEqualTo(Long.BYTES);
+        assertThat(block.getSlice(2).getLong(0)).isEqualTo(17);
     }
 
     @Test

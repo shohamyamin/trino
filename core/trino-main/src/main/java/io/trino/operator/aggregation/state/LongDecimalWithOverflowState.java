@@ -13,6 +13,8 @@
  */
 package io.trino.operator.aggregation.state;
 
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateMetadata;
 
@@ -33,4 +35,9 @@ public interface LongDecimalWithOverflowState
     void setOverflow(long overflow);
 
     void addOverflow(long overflow);
+
+    default Slice getSerializationBuffer()
+    {
+        return Slices.allocate(3 * Long.BYTES);
+    }
 }

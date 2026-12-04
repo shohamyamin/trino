@@ -13,6 +13,7 @@
  */
 package io.trino.operator.aggregation.state;
 
+import io.airlift.slice.Slice;
 import io.trino.array.BooleanBigArray;
 import io.trino.array.LongBigArray;
 import io.trino.spi.function.AccumulatorState;
@@ -52,6 +53,8 @@ public class LongDecimalWithOverflowStateFactory
         private final LongBigArray unscaledDecimals = new LongBigArray();
         @Nullable
         private LongBigArray overflows; // lazily initialized on the first overflow
+        @Nullable
+        private Slice serializationBuffer;
 
         @Override
         public void ensureCapacity(int size)
@@ -125,9 +128,20 @@ public class LongDecimalWithOverflowStateFactory
         }
 
         @Override
+        public Slice getSerializationBuffer()
+        {
+            // The output block builder copies each entry before the next group is serialized.
+            if (serializationBuffer == null) {
+                serializationBuffer = LongDecimalWithOverflowState.super.getSerializationBuffer();
+            }
+            return serializationBuffer;
+        }
+
+        @Override
         public long getEstimatedSize()
         {
-            return INSTANCE_SIZE + isNotNull.sizeOf() + unscaledDecimals.sizeOf() + (overflows == null ? 0 : overflows.sizeOf());
+            return INSTANCE_SIZE + isNotNull.sizeOf() + unscaledDecimals.sizeOf() + (overflows == null ? 0 : overflows.sizeOf()) +
+                    (serializationBuffer == null ? 0 : serializationBuffer.getRetainedSize());
         }
     }
 
