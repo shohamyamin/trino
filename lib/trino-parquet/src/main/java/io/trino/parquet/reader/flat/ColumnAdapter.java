@@ -13,6 +13,7 @@
  */
 package io.trino.parquet.reader.flat;
 
+import io.trino.parquet.reader.decoders.ValueDecoder;
 import io.trino.spi.block.Block;
 
 import java.util.List;
@@ -24,6 +25,17 @@ import static io.trino.spi.block.Bitmap.getBits;
 
 public interface ColumnAdapter<BufferType>
 {
+    /// Reads a range containing nulls, using the materialized validity bitmap for that range.
+    default void readNullableValues(ValueDecoder<BufferType> decoder, BufferType values, long[] valueIsValid, int offset, int nonNullCount, int valueCount)
+    {
+        BufferType packed = createTemporaryBuffer(offset, nonNullCount, values);
+        if (nonNullCount > 0) {
+            decoder.read(packed, 0, nonNullCount);
+        }
+        // Binary buffers must propagate offsets even for an all-null range.
+        unpackNullValues(packed, values, valueIsValid, offset, nonNullCount, valueCount);
+    }
+
     /**
      * Temporary buffer used for null unpacking
      */

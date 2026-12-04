@@ -23,7 +23,7 @@ import static io.airlift.slice.SizeOf.sizeOf;
 import static java.lang.Math.toIntExact;
 
 public class IntColumnAdapter
-        implements ColumnAdapter<int[]>
+        implements PrimitiveArrayColumnAdapter<int[]>
 {
     public static final IntColumnAdapter INT_ADAPTER = new IntColumnAdapter();
 
