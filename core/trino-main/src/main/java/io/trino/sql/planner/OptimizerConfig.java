@@ -74,7 +74,7 @@ public class OptimizerConfig
     private MarkDistinctStrategy markDistinctStrategy;
     private DistinctAggregationsStrategy distinctAggregationsStrategy;
     private boolean preferPartialAggregation = true;
-    private boolean shareCommonFragments;
+    private boolean shareCommonFragments = true;
     private DataSize shareCommonFragmentsMaxSize = DataSize.of(256, MEGABYTE);
     private boolean pushAggregationThroughOuterJoin = true;
     private boolean enableIntermediateAggregations;
