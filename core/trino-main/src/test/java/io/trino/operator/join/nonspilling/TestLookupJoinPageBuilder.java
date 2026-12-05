@@ -110,10 +110,10 @@ public class TestLookupJoinPageBuilder
         assertThat(output.getPositionCount()).isEqualTo(0);
         lookupJoinPageBuilder.reset();
 
-        // the probe covers non-sequential positions
+        // the probe starts with a contiguous region, then skips a position
         probe = joinProbeFactory.createJoinProbe(page, lookupSource);
         for (int joinPosition = 0; probe.advanceNextPosition(); joinPosition++) {
-            if (joinPosition % 2 == 1) {
+            if (joinPosition < 10 || joinPosition == 50) {
                 continue;
             }
             lookupJoinPageBuilder.appendRow(probe, lookupSource, joinPosition);
@@ -121,10 +121,11 @@ public class TestLookupJoinPageBuilder
         output = lookupJoinPageBuilder.build(probe);
         assertThat(output.getChannelCount()).isEqualTo(2);
         assertThat(output.getBlock(0)).isInstanceOf(DictionaryBlock.class);
-        assertThat(output.getPositionCount()).isEqualTo(entries / 2);
-        for (int i = 0; i < entries / 2; i++) {
-            assertThat(BIGINT.getLong(output.getBlock(0), i)).isEqualTo(i * 2L);
-            assertThat(BIGINT.getLong(output.getBlock(1), i)).isEqualTo(i * 2L);
+        assertThat(output.getPositionCount()).isEqualTo(entries - 11);
+        for (int i = 0; i < output.getPositionCount(); i++) {
+            long expected = i < 40 ? i + 10 : i + 11;
+            assertThat(BIGINT.getLong(output.getBlock(0), i)).isEqualTo(expected);
+            assertThat(BIGINT.getLong(output.getBlock(1), i)).isEqualTo(expected);
         }
         lookupJoinPageBuilder.reset();
 

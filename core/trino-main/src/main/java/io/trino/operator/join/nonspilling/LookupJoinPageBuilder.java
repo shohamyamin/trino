@@ -43,7 +43,6 @@ public class LookupJoinPageBuilder
     private long estimatedProbeBlockBytes;
     private long estimatedProbeRowSize = -1;
     private int previousPosition = -1;
-    private boolean isSequentialProbeIndices = true;
     private boolean repeatBuildRow;
 
     public LookupJoinPageBuilder(List<Type> buildTypes)
@@ -61,14 +60,14 @@ public class LookupJoinPageBuilder
 
     public boolean isEmpty()
     {
-        return probeIndexBuilder.isEmpty() && buildPageBuilder.isEmpty();
+        return buildPageBuilder.isEmpty();
     }
 
     public int getPositionCount()
     {
         // when build rows are repeated then position count is equal to probe position count
         verify(!repeatBuildRow);
-        return probeIndexBuilder.size();
+        return buildPageBuilder.getPositionCount();
     }
 
     public void reset()
@@ -79,7 +78,6 @@ public class LookupJoinPageBuilder
         estimatedProbeBlockBytes = 0;
         estimatedProbeRowSize = -1;
         previousPosition = -1;
-        isSequentialProbeIndices = true;
         repeatBuildRow = false;
     }
 
@@ -122,13 +120,13 @@ public class LookupJoinPageBuilder
             return buildRepeatedPage(probe);
         }
 
-        int outputPositions = probeIndexBuilder.size();
-        verify(buildPageBuilder.getPositionCount() == outputPositions);
+        int outputPositions = buildPageBuilder.getPositionCount();
 
         int[] probeOutputChannels = probe.getOutputChannels();
         Block[] blocks = new Block[probeOutputChannels.length + buildOutputChannelCount];
         Page probePage = probe.getPage();
-        if (!isSequentialProbeIndices || outputPositions == 0) {
+        if (!probeIndexBuilder.isEmpty() || outputPositions == 0) {
+            verify(probeIndexBuilder.size() == outputPositions);
             int[] probeIndices = probeIndexBuilder.toIntArray();
             for (int i = 0; i < probeOutputChannels.length; i++) {
                 blocks[i] = probePage.getBlock(probeOutputChannels[i]).getPositions(probeIndices, 0, outputPositions);
@@ -136,8 +134,7 @@ public class LookupJoinPageBuilder
         }
         else {
             // probeIndices are sequential without holes
-            int startRegion = probeIndexBuilder.getInt(0);
-            verify(previousPosition - startRegion == outputPositions - 1);
+            int startRegion = previousPosition - (outputPositions - 1);
             // probeIndices are a simple covering of the block, output the probe block directly
             boolean outputProbeBlocksDirectly = startRegion == 0 && outputPositions == probePage.getPositionCount();
 
@@ -165,8 +162,7 @@ public class LookupJoinPageBuilder
         // and probe join channels are run length encoded.
         verify(probe.areProbeJoinChannelsRunLengthEncoded());
         verify(buildPageBuilder.getPositionCount() == 1);
-        verify(probeIndexBuilder.size() == 1);
-        verify(probeIndexBuilder.getInt(0) == 0);
+        verify(previousPosition == 0);
 
         int positionCount = probe.getPage().getPositionCount();
         int[] probeOutputChannels = probe.getOutputChannels();
@@ -199,10 +195,19 @@ public class LookupJoinPageBuilder
         int position = probe.getPosition();
         // positions to be appended should be in ascending order
         verify(position >= 0 && previousPosition <= position);
-        isSequentialProbeIndices &= position == previousPosition + 1 || previousPosition == -1;
-
-        // Update probe indices and size
-        probeIndexBuilder.add(position);
+        if (!probeIndexBuilder.isEmpty()) {
+            probeIndexBuilder.add(position);
+        }
+        else if (previousPosition >= 0 && position != previousPosition + 1) {
+            // Until the first gap or duplicate, the indices can be recovered from the contiguous prefix.
+            int prefixLength = buildPageBuilder.getPositionCount();
+            int start = previousPosition - (prefixLength - 1);
+            probeIndexBuilder.ensureCapacity(prefixLength + 1);
+            for (int i = 0; i < prefixLength; i++) {
+                probeIndexBuilder.add(start + i);
+            }
+            probeIndexBuilder.add(position);
+        }
         estimatedProbeBlockBytes += Integer.BYTES;
 
         // Update memory usage for probe side.
