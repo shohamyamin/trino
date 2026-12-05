@@ -16,6 +16,10 @@ package io.trino.sql.planner;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.plugin.tpch.TpchConnectorFactory;
+import io.trino.sql.DynamicFilters.Descriptor;
+import io.trino.sql.ir.ComparisonOperator;
+import io.trino.sql.planner.optimizations.PlanNodeSearcher;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.testing.PlanTester;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
@@ -23,11 +27,22 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import java.util.List;
+import java.util.Set;
+
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
+import static io.trino.SystemSessionProperties.USE_TABLE_SCAN_NODE_PARTITIONING;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.execution.warnings.WarningCollector.NOOP;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.sql.DynamicFilters.extractDynamicFilters;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.planner.LogicalPlanner.Stage.OPTIMIZED_AND_VALIDATED;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -73,11 +88,50 @@ public class TestCommonFragmentDeduplicator
     }
 
     @Test
+    public void testRepeatedExternalDynamicFilter()
+    {
+        @Language("SQL") String sql =
+                """
+                WITH t AS (SELECT linenumber, partkey, suppkey, sum(quantity) total FROM lineitem GROUP BY linenumber, partkey, suppkey)
+                SELECT sum(u.total)
+                FROM (
+                    SELECT linenumber, partkey, suppkey, total FROM t
+                    UNION ALL
+                    SELECT linenumber, partkey, suppkey, total + 1 FROM t
+                    UNION ALL
+                    SELECT linenumber, partkey, suppkey + 1, total FROM t
+                ) u JOIN customer b ON u.linenumber = b.nationkey AND b.custkey BETWEEN u.partkey AND u.suppkey
+                """;
+        // Both BETWEEN bounds use the dynamic filter on b.custkey. Only the first two scans can consume both bounds.
+        Set<ComparisonOperator> bothBounds = Set.of(LESS_THAN_OR_EQUAL, GREATER_THAN_OR_EQUAL);
+        Set<ComparisonOperator> lowerBound = Set.of(LESS_THAN_OR_EQUAL);
+        assertThat(scanBounds(sql, false)).containsExactlyInAnyOrder(bothBounds, bothBounds, lowerBound);
+        assertThat(scanBounds(sql, true)).containsExactlyInAnyOrder(bothBounds, lowerBound);
+    }
+
+    @Test
     public void testNotSharedWithRetries()
     {
         // the fault-tolerant scheduler does not support fragments that have several consumers
         assertThat(fragmentCount("TASK", true)).isEqualTo(fragmentCount("TASK", false));
         assertThat(fragmentCount("QUERY", true)).isEqualTo(fragmentCount("QUERY", false));
+    }
+
+    private List<Set<ComparisonOperator>> scanBounds(@Language("SQL") String sql, boolean share)
+    {
+        Session session = Session.builder(planTester.getDefaultSession())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .setSystemProperty(USE_TABLE_SCAN_NODE_PARTITIONING, "false")
+                .setSystemProperty(SHARE_COMMON_FRAGMENTS, Boolean.toString(share))
+                .build();
+        return fragments(session, sql).stream()
+                .flatMap(fragment -> PlanNodeSearcher.searchFrom(fragment.getRoot()).whereIsInstanceOfAny(FilterNode.class).findAll().stream())
+                .map(FilterNode.class::cast)
+                .map(filter -> extractDynamicFilters(filter.getPredicate()).dynamicConjuncts().stream()
+                        .map(Descriptor::getOperator)
+                        .filter(operator -> operator != EQUAL)
+                        .collect(toImmutableSet()))
+                .collect(toImmutableList());
     }
 
     private int fragmentCount(String retryPolicy, boolean share)
@@ -86,9 +140,14 @@ public class TestCommonFragmentDeduplicator
                 .setSystemProperty(RETRY_POLICY, retryPolicy)
                 .setSystemProperty(SHARE_COMMON_FRAGMENTS, Boolean.toString(share))
                 .build();
+        return fragments(session, SELF_JOIN).size();
+    }
+
+    private List<PlanFragment> fragments(Session session, @Language("SQL") String sql)
+    {
         return planTester.inTransaction(session, transactionSession -> {
-            Plan plan = planTester.createPlan(transactionSession, SELF_JOIN, planTester.getPlanOptimizers(false), OPTIMIZED_AND_VALIDATED, NOOP, createPlanOptimizersStatsCollector());
-            return planTester.createSubPlans(transactionSession, plan, false).getAllFragments().size();
+            Plan plan = planTester.createPlan(transactionSession, sql, planTester.getPlanOptimizers(false), OPTIMIZED_AND_VALIDATED, NOOP, createPlanOptimizersStatsCollector());
+            return planTester.createSubPlans(transactionSession, plan, false).getAllFragments();
         });
     }
 }
