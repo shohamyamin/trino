@@ -75,6 +75,7 @@ import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static java.lang.Double.NaN;
 import static java.lang.Double.isNaN;
+import static java.util.Collections.disjoint;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -486,6 +487,7 @@ public final class CommonFragmentDeduplicator
         private final Map<DynamicFilterId, DynamicFilterId> consumerPairs = new HashMap<>();
         private final Map<PlanNodeId, PlanNodeId> nodePairs = new HashMap<>();
         private final Set<DynamicFilterId> commonExternal = new HashSet<>();
+        private final Set<DynamicFilterId> unmatchedLeftExternal = new HashSet<>();
         private PlanFragment currentLeftFragment;
         // whether the left or right copy loses a dynamic filter on a scan that is not small
         private boolean leftLosesFilter;
@@ -507,6 +509,11 @@ public final class CommonFragmentDeduplicator
         boolean matches()
         {
             if (!subPlans(left, right)) {
+                return false;
+            }
+            // The rewriter retains filters by ID. Keeping a partially matched ID would also keep its
+            // unmatched left predicates; dropping it could remove a matched filter on a large scan.
+            if (!disjoint(commonExternal, unmatchedLeftExternal)) {
                 return false;
             }
             // A copy may lose dynamic filters only if the other copy keeps all of its own, so that
@@ -665,6 +672,7 @@ public final class CommonFragmentDeduplicator
                     rightExternal.remove(same.get());
                 }
                 else {
+                    unmatchedLeftExternal.add(descriptor.getId());
                     leftRemoved = true;
                 }
             }
