@@ -27,6 +27,7 @@ import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.JoinNode.DistributionType;
 import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
@@ -40,7 +41,7 @@ import java.util.Optional;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.getJoinMaxBroadcastTableSize;
 import static io.trino.spi.type.IntegerType.INTEGER;
-import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
+import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.Patterns.union;
 
@@ -48,7 +49,7 @@ import static io.trino.sql.planner.plan.Patterns.union;
  * Transposes the increasing join chains in an expanded recursive UNION ALL.
  * (A join B) union (C join D) becomes (A union C) join (B union D), with an
  * additional equality on the branch number. Each original input still runs
- * independently, but compatible layers share a broadcast and a hash join.
+ * independently, but compatible layers share a hash join and its distribution.
  */
 public class MergeJoinLayers
         implements Rule<UnionNode>
@@ -68,17 +69,24 @@ public class MergeJoinLayers
         // Leave the base term and convergence check in place.
         List<Source> sources = new ArrayList<>();
         List<Branch> chains = new ArrayList<>();
+        boolean mixed = false;
         long maxBuildSize = getJoinMaxBroadcastTableSize(context.getSession()).toBytes();
         for (int index = 0; index < node.getSources().size(); index++) {
             Source source = new Source(node.getSources().get(index), node.sourceOutputLayout(index));
             if (index > 0 && index < node.getSources().size() - 1) {
                 Optional<Branch> branch = match(source, index, context);
-                if (branch.isPresent() && branch.get().depth() == index) {
+                if (branch.isPresent() && branch.get().depth() == index && branch.get().canMergeRoot()) {
+                    boolean nextMixed = branch.get().partitionedLayers() > 0;
+                    if (mixed != nextMixed) {
+                        sources.addAll(merge(chains, false, mixed, maxBuildSize, context));
+                        chains.clear();
+                        mixed = nextMixed;
+                    }
                     chains.add(branch.get());
                     continue;
                 }
             }
-            sources.addAll(merge(chains, false, maxBuildSize, context));
+            sources.addAll(merge(chains, false, mixed, maxBuildSize, context));
             chains.clear();
             sources.add(source);
         }
@@ -97,12 +105,12 @@ public class MergeJoinLayers
                 node = context.getLookup().resolve(node.getSources().getFirst());
             }
             if (node instanceof TableScanNode scan && !scan.isUpdateTarget() && scan.getUseConnectorNodePartitioning().equals(Optional.of(false))) {
-                return Optional.of(new Branch(source, index, scan.getTable().catalogHandle(), 0, Optional.empty()));
+                return Optional.of(new Branch(source, index, scan.getTable().catalogHandle(), 0, 0, Optional.empty()));
             }
             return Optional.empty();
         }
         if (join.getType() != INNER || join.getCriteria().size() != 1 || join.getFilter().isPresent() ||
-                !join.getDynamicFilters().isEmpty() || !join.getDistributionType().equals(Optional.of(REPLICATED))) {
+                !join.getDynamicFilters().isEmpty() || join.getDistributionType().isEmpty()) {
             return Optional.empty();
         }
 
@@ -126,21 +134,22 @@ public class MergeJoinLayers
             return Optional.empty();
         }
 
-        PlanNodeStatsEstimate stats = context.getStatsProvider().getStats(join.getRight());
-        double buildSize = stats.getOutputSizeInBytes(build.get().source().layout()) + (INTEGER.getFixedSize() + 1) * stats.getOutputRowCount();
         int depth = probe.get().depth() + build.get().depth() + 1;
-        return Optional.of(new Branch(source, index, probe.get().catalog(), depth, Optional.of(new Layer(probe.get(), build.get(), probeFirst, buildSize))));
+        DistributionType distribution = join.getDistributionType().orElseThrow();
+        int partitionedLayers = probe.get().partitionedLayers() + build.get().partitionedLayers() + (distribution == PARTITIONED ? 1 : 0);
+        Layer layer = new Layer(probe.get(), build.get(), probeFirst, distribution);
+        return Optional.of(new Branch(source, index, probe.get().catalog(), depth, partitionedLayers, Optional.of(layer)));
     }
 
-    private static List<Source> merge(List<Branch> branches, boolean tagged, long maxBuildSize, Context context)
+    private static List<Source> merge(List<Branch> branches, boolean tagged, boolean mixed, long maxBuildSize, Context context)
     {
         ImmutableList.Builder<Source> sources = ImmutableList.builder();
         for (int start = 0; start < branches.size(); ) {
             Branch first = branches.get(start);
             int end = start;
             double buildSize = 0;
-            while (end < branches.size() && first.compatibleWith(branches.get(end))) {
-                buildSize += branches.get(end).layer().orElseThrow().buildSize();
+            while (end < branches.size() && first.compatibleWith(branches.get(end), mixed)) {
+                buildSize += branches.get(end).layer().orElseThrow().taggedBuildSize(context);
                 if (!(buildSize <= maxBuildSize)) {
                     // This also excludes unknown estimates.
                     break;
@@ -155,8 +164,13 @@ public class MergeJoinLayers
             List<Layer> layers = branches.subList(start, end).stream()
                     .map(branch -> branch.layer().orElseThrow())
                     .collect(toImmutableList());
-            Source probe = combine(layers.stream().map(Layer::probe).collect(toImmutableList()), maxBuildSize, context);
-            Source build = combine(layers.stream().map(Layer::build).collect(toImmutableList()), maxBuildSize, context);
+            List<Branch> probes = layers.stream().map(Layer::probe).collect(toImmutableList());
+            List<Branch> builds = layers.stream().map(Layer::build).collect(toImmutableList());
+            List<Source> probeInputs = mixed
+                    ? probes.stream().map(branch -> branch.tagged(context)).collect(toImmutableList())
+                    : merge(probes, true, false, maxBuildSize, context);
+            Source probe = combine(probeInputs, context);
+            Source build = combine(merge(builds, true, mixed, maxBuildSize, context), context);
             Symbol probeValue = probe.layout().getFirst();
             Symbol buildValue = build.layout().getFirst();
             Symbol tag = probe.layout().getLast();
@@ -172,7 +186,7 @@ public class MergeJoinLayers
                     ImmutableList.of(buildValue),
                     false,
                     Optional.empty(),
-                    Optional.of(REPLICATED),
+                    Optional.of(layers.getFirst().distribution()),
                     Optional.empty(),
                     ImmutableMap.of(),
                     Optional.empty());
@@ -183,9 +197,8 @@ public class MergeJoinLayers
         return sources.build();
     }
 
-    private static Source combine(List<Branch> branches, long maxBuildSize, Context context)
+    private static Source combine(List<Source> inputs, Context context)
     {
-        List<Source> inputs = merge(branches, true, maxBuildSize, context);
         if (inputs.size() == 1) {
             return inputs.getFirst();
         }
@@ -212,14 +225,46 @@ public class MergeJoinLayers
 
     private record Source(PlanNode node, List<Symbol> layout) {}
 
-    private record Layer(Branch probe, Branch build, boolean probeFirst, double buildSize) {}
-
-    private record Branch(Source source, int index, CatalogHandle catalog, int depth, Optional<Layer> layer)
+    private record Layer(Branch probe, Branch build, boolean probeFirst, DistributionType distribution)
     {
-        public boolean compatibleWith(Branch other)
+        public Optional<DistributionType> residual()
+        {
+            return build.layer().map(Layer::distribution);
+        }
+
+        public double taggedBuildSize(Context context)
+        {
+            PlanNodeStatsEstimate stats = context.getStatsProvider().getStats(build.source().node());
+            return stats.getOutputSizeInBytes(build.source().layout()) + (INTEGER.getFixedSize() + 1) * stats.getOutputRowCount();
+        }
+    }
+
+    private record Branch(Source source, int index, CatalogHandle catalog, int depth, int partitionedLayers, Optional<Layer> layer)
+    {
+        public boolean canMergeRoot()
+        {
+            if (partitionedLayers == 0) {
+                return true;
+            }
+            if (partitionedLayers == depth) {
+                return false;
+            }
+            // AddExchanges speculatively plans a partitioned probe union's inputs.
+            // Keep these shallow so only the build, with concrete partitioning, recurses.
+            for (Optional<Layer> current = layer; current.isPresent(); current = current.get().build().layer()) {
+                if (current.get().probe().layer().isPresent()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public boolean compatibleWith(Branch other, boolean mixed)
         {
             return layer.isPresent() && other.layer().isPresent() &&
                     catalog.equals(other.catalog()) &&
+                    layer.get().distribution() == other.layer().get().distribution() &&
+                    (!mixed || layer.get().residual().equals(other.layer().get().residual())) &&
                     layer.get().probeFirst() == other.layer().get().probeFirst() &&
                     layer.get().probe().source().layout().getLast().type().equals(other.layer().get().probe().source().layout().getLast().type());
         }

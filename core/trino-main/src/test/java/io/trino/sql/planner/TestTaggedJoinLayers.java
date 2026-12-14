@@ -16,9 +16,11 @@ package io.trino.sql.planner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.connector.MockConnectorColumnHandle;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorPlugin;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.statistics.ColumnStatistics;
 import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.sql.planner.assertions.BasePlanTest;
@@ -30,19 +32,23 @@ import io.trino.testing.MaterializedRow;
 import io.trino.testing.StandaloneQueryRunner;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.List;
 
+import static io.trino.SystemSessionProperties.COST_ESTIMATION_WORKER_COUNT;
 import static io.trino.SystemSessionProperties.ENABLE_STATS_CALCULATOR;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_MAX_BROADCAST_TABLE_SIZE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.MAX_RECURSION_DEPTH;
+import static io.trino.SystemSessionProperties.QUERY_MAX_STAGE_COUNT;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.execution.warnings.WarningCollector.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.LogicalPlanner.Stage.OPTIMIZED_AND_VALIDATED;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
+import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.Arrays.asList;
@@ -82,6 +88,48 @@ public class TestTaggedJoinLayers
     }
 
     @Test
+    @Timeout(60)
+    public void testMixedChain()
+    {
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(MAX_RECURSION_DEPTH, "20")
+                .setSystemProperty(QUERY_MAX_STAGE_COUNT, "500")
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .setSystemProperty(COST_ESTIMATION_WORKER_COUNT, "3")
+                .build();
+        @Language("SQL") String query =
+                """
+                WITH RECURSIVE tree(root, id) AS (
+                    SELECT regionkey + 10, regionkey FROM region
+                    UNION ALL
+                    SELECT tree.root, n.nationkey
+                    FROM nation n JOIN tree ON n.regionkey = tree.id)
+                SELECT root, id FROM tree
+                """;
+        // The region build is replicated, then the 25-row results are partitioned.
+        // Each layer peels off the branch whose residual starts with the replicated join.
+        PlanNode plan = plan(session, query);
+        assertThat(taggedJoins(plan)).hasSize(17)
+                .allSatisfy(join -> {
+                    assertThat(join.getDistributionType()).contains(PARTITIONED);
+                    assertThat(searchFrom(join.getLeft()).whereIsInstanceOfAny(JoinNode.class).count()).isZero();
+                });
+        assertThat(searchFrom(plan).whereIsInstanceOfAny(TableScanNode.class).findAll())
+                .hasSize(253)
+                .extracting(PlanNode::getId)
+                .doesNotHaveDuplicates();
+        PlanNode convergence = searchFrom(plan).whereIsInstanceOfAny(WindowNode.class).findOnlyElement();
+        assertThat(searchFrom(convergence).whereIsInstanceOfAny(JoinNode.class).count()).isEqualTo(21);
+        assertThat(taggedJoins(convergence)).isEmpty();
+        Session shallow = Session.builder(session).setSystemProperty(MAX_RECURSION_DEPTH, "4").build();
+        // The two partitioned builds need 2 * 25 * (9 + 9 + 5) bytes including tags.
+        assertThat(taggedJoins(plan(Session.builder(shallow).setSystemProperty(JOIN_MAX_BROADCAST_TABLE_SIZE, "1150B").build(), query))).hasSize(1);
+        assertThat(taggedJoins(plan(Session.builder(shallow).setSystemProperty(JOIN_MAX_BROADCAST_TABLE_SIZE, "1149B").build(), query))).isEmpty();
+        assertThat(taggedJoins(plan(Session.builder(shallow).setSystemProperty(ENABLE_STATS_CALCULATOR, "false").build(), query))).isEmpty();
+        assertThat(taggedJoins(plan(Session.builder(shallow).setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED").build(), query))).isEmpty();
+    }
+
+    @Test
     public void testBroadcastBudget()
     {
         Session session = Session.builder(getPlanTester().getDefaultSession())
@@ -111,6 +159,72 @@ public class TestTaggedJoinLayers
         return searchFrom(plan).where(node -> node instanceof JoinNode join && join.getCriteria().size() == 2).findAll().stream()
                 .map(JoinNode.class::cast)
                 .toList();
+    }
+
+    @Test
+    public void testMixedResiduals()
+    {
+        Session session = testSessionBuilder()
+                .setCatalog("mock")
+                .setSchema("default")
+                .setSystemProperty(COST_ESTIMATION_WORKER_COUNT, "3")
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .build();
+        try (var runner = new StandaloneQueryRunner(session)) {
+            runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
+                    .withGetColumns(_ -> ImmutableList.of(new ColumnMetadata("id", BIGINT), new ColumnMetadata("parent", BIGINT)))
+                    .withGetTableStatistics(table -> {
+                        int rows = table.getTableName().equals("small") ? 5 : 25;
+                        return TableStatistics.builder()
+                                .setRowCount(Estimate.of(rows))
+                                .setColumnStatistics(new MockConnectorColumnHandle("id", BIGINT), columnStats(rows))
+                                .setColumnStatistics(new MockConnectorColumnHandle("parent", BIGINT), columnStats(5))
+                                .build();
+                    })
+                    .withData(_ -> ImmutableList.of(
+                            ImmutableList.of(1L, 0L),
+                            ImmutableList.of(2L, 1L),
+                            ImmutableList.of(2L, 1L),
+                            ImmutableList.of(3L, 2L),
+                            ImmutableList.of(4L, 3L),
+                            ImmutableList.of(5L, 4L)))
+                    .build()));
+            runner.createCatalog("mock", "mock", ImmutableMap.of());
+            // From the root down the two long branches are P/R/P and P/R/P/P.
+            // Merge the common P/R, but leave the two different residuals intact.
+            @Language("SQL") String query =
+                    """
+                    WITH
+                    base AS (SELECT nullif(parent, 0) AS root, id FROM small),
+                    a AS (SELECT base.root, e.id FROM small e JOIN base ON e.parent = base.id),
+                    b AS (SELECT a.root, e.id FROM small e JOIN a ON e.parent = a.id),
+                    c AS (SELECT a.root, e.id FROM edges e JOIN a ON e.parent = a.id),
+                    d AS (SELECT b.root, e.id FROM edges e JOIN b ON e.parent = b.id)
+                    SELECT root, id FROM base
+                    UNION ALL SELECT root, id FROM a
+                    UNION ALL SELECT root, id FROM b
+                    UNION ALL SELECT c.root, e.id FROM edges e JOIN c ON nullif(e.parent, 0) = c.id
+                    UNION ALL SELECT d.root, e.id FROM edges e JOIN d ON nullif(e.parent, 0) = d.id
+                    UNION ALL SELECT root, id FROM base
+                    """;
+            var result = runner.executeWithPlan(session, query);
+            PlanNode plan = result.queryPlan().orElseThrow().getRoot();
+            assertThat(searchFrom(plan).whereIsInstanceOfAny(JoinNode.class).count()).isEqualTo(8);
+            assertThat(taggedJoins(plan))
+                    .extracting(join -> join.getDistributionType().orElseThrow())
+                    .containsExactlyInAnyOrder(PARTITIONED, REPLICATED);
+            Session unmerged = Session.builder(session).setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED").build();
+            assertThat(result.result().getMaterializedRows()).containsExactlyInAnyOrderElementsOf(runner.execute(unmerged, query).getMaterializedRows());
+
+            // A join probe even deep in one residual must exclude the entire branch.
+            var joinProbe = runner.executeWithPlan(session, query.replace("small e JOIN a", "a JOIN small e"));
+            assertThat(taggedJoins(joinProbe.queryPlan().orElseThrow().getRoot())).isEmpty();
+        }
+    }
+
+    private static ColumnStatistics columnStats(int distinct)
+    {
+        return ColumnStatistics.builder().setNullsFraction(Estimate.of(0)).setDistinctValuesCount(Estimate.of(distinct)).build();
     }
 
     @Test
