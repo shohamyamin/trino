@@ -70,6 +70,7 @@ import io.trino.sql.planner.iterative.rule.LimitBoolOrAggregationSource;
 import io.trino.sql.planner.iterative.rule.MergeExcept;
 import io.trino.sql.planner.iterative.rule.MergeFilters;
 import io.trino.sql.planner.iterative.rule.MergeIntersect;
+import io.trino.sql.planner.iterative.rule.MergeJoinLayers;
 import io.trino.sql.planner.iterative.rule.MergeLimitOverProjectWithSort;
 import io.trino.sql.planner.iterative.rule.MergeLimitWithDistinct;
 import io.trino.sql.planner.iterative.rule.MergeLimitWithSort;
@@ -917,7 +918,9 @@ public class PlanOptimizers
                             ruleStats,
                             statsCalculator,
                             costCalculator,
-                            ImmutableSet.of(new PushTableWriteThroughUnion()))); // Must run before AddExchanges
+                            ImmutableSet.of(
+                                    new PushTableWriteThroughUnion(),
+                                    new MergeJoinLayers()))); // Must run after connector pushdown and before AddExchanges
             // unalias symbols before adding exchanges to use same partitioning symbols in joins, aggregations and other
             // operators that require node partitioning
             builder.add(new UnaliasSymbolReferences());
