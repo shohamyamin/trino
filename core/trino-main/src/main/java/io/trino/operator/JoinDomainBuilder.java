@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.base.Throwables;
+import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
@@ -25,10 +26,12 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.VarcharType;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.Arrays;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
@@ -56,6 +59,7 @@ public class JoinDomainBuilder
     private static final int INSTANCE_SIZE = instanceSize(JoinDomainBuilder.class);
 
     private static final int DEFAULT_DISTINCT_HASH_CAPACITY = 64;
+    private static final int MIN_RADIX_SORT_SIZE = 1024;
 
     private static final int VECTOR_LENGTH = Long.BYTES;
     private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, LITTLE_ENDIAN);
@@ -298,7 +302,17 @@ public class JoinDomainBuilder
                     writeValue(i, distinctValues);
                 }
             }
-            return Domain.create(ValueSet.copyOf(type, distinctValues.build()), nullAllowed);
+            Block values = distinctValues.build();
+            if (type instanceof VarcharType && distinctSize >= MIN_RADIX_SORT_SIZE) {
+                // With ordered input, the sort in ValueSet.copyOf only has to scan one run.
+                Slice[] keys = new Slice[distinctSize];
+                for (int i = 0; i < distinctSize; i++) {
+                    keys[i] = type.getSlice(values, i);
+                }
+                VarcharRadixSort.sort(keys);
+                return Domain.create(ValueSet.copyOf(type, Arrays.asList(keys)), nullAllowed);
+            }
+            return Domain.create(ValueSet.copyOf(type, values), nullAllowed);
         }
         if (collectMinMax) {
             if (minValue == null) {

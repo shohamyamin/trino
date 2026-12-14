@@ -36,6 +36,7 @@ import io.trino.operator.project.PageFieldsToInputParametersRewriter;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.gen.ClassTemplateCache;
@@ -210,6 +211,10 @@ public class ColumnarFilterCompiler
     {
         // an IN over a reference reads the same channel as the reference alone
         PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(reference, layout);
+        if (reference.type() instanceof VarcharType && !distinctNonNullValues.isEmpty()) {
+            ColumnarFilter filter = new VarcharInSetDynamicFilter(result.inputChannels(), distinctNonNullValues);
+            return Optional.of(() -> filter);
+        }
         Optional<InSetDynamicFilterGenerator> generator = InSetDynamicFilterGenerator.tryCreate(reference, distinctNonNullValues, result.compactLayout(), metadata, charVarcharCoercion, functionManager, plannerContext.getTypeOperators());
         return generator.map(inSetGenerator -> compileInSetDynamicFilter(inSetGenerator, result.inputChannels()));
     }

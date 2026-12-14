@@ -15,6 +15,8 @@ package io.trino.sql.gen.columnar;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
+import io.airlift.slice.XxHash64;
 import io.trino.FullConnectorSession;
 import io.trino.Session;
 import io.trino.connector.TestingColumnHandle;
@@ -61,6 +63,7 @@ import java.util.stream.LongStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.block.BlockAssertions.createBlockOfReals;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
@@ -86,7 +89,9 @@ import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -109,6 +114,7 @@ public class TestDynamicPageFilter
             BIGINT,
             INTEGER,
             DATE,
+            VARBINARY,
             VARCHAR,
             CharType.createCharType(8),
             DOUBLE,
@@ -161,6 +167,54 @@ public class TestDynamicPageFilter
                         column, Domain.create(ValueSet.of(VARCHAR, utf8Slice("ab")), true))),
                 ImmutableMap.of(column, 0));
         verifySelectedPositions(filterPage(page, filterEvaluator), new int[] {0, 2, 4});
+    }
+
+    @Test
+    public void testVarcharDynamicFilterOffsetsAndCollisions()
+    {
+        // Force a probe through multiple occupied slots, including a miss with the same initial bucket.
+        List<Slice> collisions = IntStream.range(0, 10000)
+                .mapToObj(i -> utf8Slice("key-" + i))
+                .filter(key -> (XxHash64.hash(key) & 31) == 0)
+                .limit(3)
+                .collect(toImmutableList());
+        Slice binary = wrappedBuffer(new byte[] {0, -1, 0, -128});
+        List<Object> values = ImmutableList.of(collisions.get(0), collisions.get(1), binary, utf8Slice(""), utf8Slice("猫"), utf8Slice("a\0"));
+        Type type = createVarcharType(32);
+        Symbol key = new Symbol(type, "key");
+        ColumnarFilter filter = COMPILER.generateInSetDynamicFilter(getCharVarcharCoercion(SESSION), key.toSymbolReference(), values, ImmutableMap.of(key, 2))
+                .orElseThrow()
+                .get();
+        assertThat(filter.getInputChannels().getInputChannels()).containsExactly(2);
+
+        Block flat = block(type, Arrays.asList(
+                utf8Slice("padding"),
+                utf8Slice(""),
+                collisions.get(1),
+                null,
+                collisions.get(2),
+                binary,
+                utf8Slice("a"),
+                utf8Slice("a\0"),
+                utf8Slice("猫"),
+                collisions.get(0),
+                utf8Slice("suffix"))).getRegion(1, 9);
+        Block dictionary = DictionaryBlock.create(11, flat, new int[] {4, 3, 1, 1, 0, 2, 7, 4, 6, 3, 5}).getRegion(1, 9);
+        Domain domain = multipleValues(type, values);
+        for (Block input : ImmutableList.of(flat, dictionary, RunLengthEncodedBlock.create(flat.getSingleValueBlock(1), 9), RunLengthEncodedBlock.create(flat.getSingleValueBlock(2), 9))) {
+            SourcePage page = SourcePage.create(input);
+            int[] selected = new int[9];
+            int count = filter.filterPositionsRange(FULL_CONNECTOR_SESSION, selected, 1, 7, page);
+            assertThat(Arrays.copyOf(selected, count)).isEqualTo(IntStream.range(1, 8)
+                    .filter(position -> domain.includesNullableValue(readNativeValue(type, input, position)))
+                    .toArray());
+
+            int[] active = {0, 0, 1, 2, 3, 4, 6, 8, 8};
+            count = filter.filterPositionsList(FULL_CONNECTOR_SESSION, selected, active, 1, 7, page);
+            assertThat(Arrays.copyOf(selected, count)).isEqualTo(Arrays.stream(active, 1, 8)
+                    .filter(position -> domain.includesNullableValue(readNativeValue(type, input, position)))
+                    .toArray());
+        }
     }
 
     @Test
