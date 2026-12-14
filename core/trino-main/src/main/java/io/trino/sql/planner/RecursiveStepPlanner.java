@@ -54,17 +54,26 @@ import io.trino.sql.tree.Union;
 import java.util.List;
 import java.util.Optional;
 
+import static io.trino.SystemSessionProperties.getExecutionPolicy;
+import static io.trino.SystemSessionProperties.getJoinDistributionType;
 import static io.trino.SystemSessionProperties.getJoinMaxBroadcastTableSize;
 import static io.trino.SystemSessionProperties.getMaxRecursionDepth;
 import static io.trino.SystemSessionProperties.getQueryMaxMemory;
 import static io.trino.SystemSessionProperties.getQueryMaxMemoryPerNode;
+import static io.trino.SystemSessionProperties.getQueryMaxTotalMemory;
+import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.isEnableStatsCalculator;
+import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isIgnoreStatsCalculatorFailures;
+import static io.trino.SystemSessionProperties.isSpillEnabled;
+import static io.trino.SystemSessionProperties.resourceOvercommit;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.metadata.OperatorNameUtil.mangleOperatorName;
+import static io.trino.operator.RetryPolicy.NONE;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
+import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.AUTOMATIC;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static java.lang.Math.min;
 
@@ -225,7 +234,11 @@ record RecursiveStepPlanner(NodeAndMappings anchor, NodeAndMappings edge, Catalo
 
     private static boolean fitsInMemory(TableHandle table, Metadata metadata, Session session)
     {
-        if (!isEnableStatsCalculator(session)) {
+        // A gathered set processor cannot spill or repartition a large input on retry.
+        if (isSpillEnabled(session) || isForceSpillingOperator(session) ||
+                getRetryPolicy(session) != NONE || resourceOvercommit(session) ||
+                getJoinDistributionType(session) != AUTOMATIC || !getExecutionPolicy(session).equals("phased") ||
+                !isEnableStatsCalculator(session)) {
             return false;
         }
         Estimate rowCount;
@@ -238,17 +251,21 @@ record RecursiveStepPlanner(NodeAndMappings anchor, NodeAndMappings edge, Catalo
             }
             throw e;
         }
-        if (rowCount.isUnknown()) {
+        if (rowCount.isUnknown() || rowCount.getValue() <= 0) {
             return false;
         }
         double depth = getMaxRecursionDepth(session);
         double largestInput = rowCount.getValue() * (depth + 1);
         double totalRows = rowCount.getValue() * depth * (depth + 3) / 2;
-        // Allow for all branches running together: PagesIndex (including initial capacity),
-        // nullable ids and parents, links and the temporary hash index, including spare capacity.
-        double memoryBytes = depth * 128 * 1024 + totalRows * 80;
-        return largestInput < Integer.MAX_VALUE &&
-                largestInput * (3 * (Integer.BYTES + 1) + Long.BYTES) <= getJoinMaxBroadcastTableSize(session).toBytes() &&
-                memoryBytes <= min(getQueryMaxMemory(session).toBytes(), getQueryMaxMemoryPerNode(session).toBytes());
+        // Estimate all branches together. Allow 32 bytes per row each for PagesIndex, the
+        // nullable id arrays and the links / hash index, including spare capacity. Budget
+        // initial buffers even for tiny estimates, and leave half the limit for estimation
+        // error, the convergence joins and the rest of the plan.
+        double bytesPerRow = 3 * 32;
+        double memoryBytes = depth * 1024 * 1024 + totalRows * bytesPerRow;
+        long limit = min(getQueryMaxMemoryPerNode(session).toBytes(), min(getQueryMaxMemory(session).toBytes(), getQueryMaxTotalMemory(session).toBytes()));
+        return largestInput < 2_000_000_000 &&
+                largestInput * bytesPerRow <= getJoinMaxBroadcastTableSize(session).toBytes() &&
+                memoryBytes <= limit / 2;
     }
 }

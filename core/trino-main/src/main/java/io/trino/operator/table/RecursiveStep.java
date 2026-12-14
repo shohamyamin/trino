@@ -25,7 +25,6 @@ import io.trino.spi.function.table.TableFunctionDataProcessor;
 import io.trino.spi.function.table.TableFunctionProcessorProvider;
 import io.trino.spi.function.table.TableFunctionProcessorState;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
-import it.unimi.dsi.fastutil.longs.LongArrayList;
 import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
@@ -36,6 +35,8 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.airlift.slice.SizeOf.sizeOfLongArray;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static io.trino.spi.function.table.TableFunctionProcessorState.Blocked.blocked;
 import static io.trino.spi.function.table.TableFunctionProcessorState.Finished.FINISHED;
@@ -44,6 +45,9 @@ import static io.trino.spi.function.table.TableFunctionProcessorState.Processed.
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static it.unimi.dsi.fastutil.Hash.DEFAULT_LOAD_FACTOR;
 import static it.unimi.dsi.fastutil.HashCommon.arraySize;
+import static it.unimi.dsi.fastutil.longs.LongArrays.EMPTY_ARRAY;
+import static java.lang.Math.ceilDiv;
+import static java.lang.Math.clamp;
 import static java.lang.Math.min;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 
@@ -61,17 +65,18 @@ public final class RecursiveStep
 
     private static final class Level
     {
-        private static final long INSTANCE_SIZE = instanceSize(Level.class) + 2L * instanceSize(LongArrayList.class);
+        private static final long INSTANCE_SIZE = instanceSize(Level.class);
 
-        private final LongArrayList ids = new LongArrayList();
-        private final LongArrayList parents = new LongArrayList();
+        private long[] ids = EMPTY_ARRAY;
+        private long[] parents = EMPTY_ARRAY;
+        private int size;
         // One-based positions. All occurrences of an id survive, including identical rows.
         private int[] firstMatch;
         private int[] nextMatch;
 
         public long retainedSize()
         {
-            return INSTANCE_SIZE + sizeOf(ids.elements()) + sizeOf(parents.elements()) + sizeOf(firstMatch) + sizeOf(nextMatch);
+            return INSTANCE_SIZE + sizeOf(ids) + sizeOf(parents) + sizeOf(firstMatch) + sizeOf(nextMatch);
         }
     }
 
@@ -81,6 +86,7 @@ public final class RecursiveStep
         private static final long NULL_ID = Long.MIN_VALUE;
         private static final long INSTANCE_SIZE = instanceSize(Processor.class);
         private static final long INDEX_SIZE = instanceSize(Int2IntOpenHashMap.class);
+        private static final long OUTPUT_ARRAY_SIZE = 3 * (sizeOfIntArray(MAX_BATCH_SIZE) + sizeOfLongArray(ceilDiv(MAX_BATCH_SIZE, Long.SIZE)));
 
         private final MemoryContext memoryContext;
         private final Level[] levels;
@@ -96,11 +102,13 @@ public final class RecursiveStep
         private Processor(int targetDepth, MemoryContext memoryContext)
         {
             this.memoryContext = memoryContext;
-            levels = new Level[targetDepth + 1];
+            int length = targetDepth + 1;
+            memoryContext.setBytes(INSTANCE_SIZE + sizeOfObjectArray(length) + sizeOfIntArray(length) +
+                    length * (Level.INSTANCE_SIZE + 2 * sizeOf(EMPTY_ARRAY)));
+            levels = new Level[length];
             Arrays.setAll(levels, _ -> new Level());
-            cursors = new int[levels.length];
+            cursors = new int[length];
             buildLevel = targetDepth;
-            memoryContext.setBytes(retainedSize());
         }
 
         @Override
@@ -117,10 +125,14 @@ public final class RecursiveStep
                     if (step != 0 && ids.isNull(inputPosition)) {
                         continue;
                     }
-                    levels[step].ids.add(ids.isNull(inputPosition) ? NULL_ID : INTEGER.getInt(ids, inputPosition));
-                    levels[step].parents.add(parents.isNull(inputPosition) ? NULL_ID : INTEGER.getInt(parents, inputPosition));
+                    Level level = levels[step];
+                    if (level.size == level.ids.length) {
+                        grow(level);
+                    }
+                    level.ids[level.size] = ids.isNull(inputPosition) ? NULL_ID : INTEGER.getInt(ids, inputPosition);
+                    level.parents[level.size] = parents.isNull(inputPosition) ? NULL_ID : INTEGER.getInt(parents, inputPosition);
+                    level.size++;
                 }
-                memoryContext.setBytes(retainedSize());
                 if (inputPosition < page.getPositionCount()) {
                     return blocked(completedFuture(null));
                 }
@@ -135,11 +147,11 @@ public final class RecursiveStep
                 return blocked(completedFuture(null));
             }
 
-            PageBuilder output = new PageBuilder(ImmutableList.of(INTEGER, INTEGER, INTEGER));
+            PageBuilder output = new PageBuilder(MAX_BATCH_SIZE, ImmutableList.of(INTEGER, INTEGER, INTEGER));
             Level roots = levels[0];
             for (int work = 0; work < MAX_BATCH_SIZE && !output.isFull(); work++) {
                 if (depth == 0) {
-                    if (rootPosition == roots.ids.size()) {
+                    if (rootPosition == roots.size) {
                         break;
                     }
                     cursors[1] = roots.firstMatch[rootPosition++];
@@ -158,18 +170,33 @@ public final class RecursiveStep
                     cursors[depth] = level.firstMatch[position];
                     continue;
                 }
+                if (output.isEmpty()) {
+                    memoryContext.setBytes(retainedSize() + OUTPUT_ARRAY_SIZE);
+                }
                 output.declarePosition();
-                writeId(output.getBlockBuilder(0), roots.ids.getLong(rootPosition - 1));
-                INTEGER.writeInt(output.getBlockBuilder(1), (int) level.ids.getLong(position));
-                writeId(output.getBlockBuilder(2), level.parents.getLong(position));
+                writeId(output.getBlockBuilder(0), roots.ids[rootPosition - 1]);
+                INTEGER.writeInt(output.getBlockBuilder(1), (int) level.ids[position]);
+                writeId(output.getBlockBuilder(2), level.parents[position]);
             }
             if (!output.isEmpty()) {
-                return produced(output.build());
+                Page result = output.build();
+                memoryContext.setBytes(retainedSize());
+                return produced(result);
             }
-            if (depth == 0 && rootPosition == roots.ids.size()) {
+            if (depth == 0 && rootPosition == roots.size) {
                 return FINISHED;
             }
             return blocked(completedFuture(null));
+        }
+
+        private void grow(Level level)
+        {
+            int capacity = clamp(level.size + (long) level.size / 2, 16, Integer.MAX_VALUE - 8);
+            // Reserve the replacement arrays while both old arrays are still live.
+            memoryContext.setBytes(retainedSize() + 2 * sizeOfLongArray(capacity));
+            level.ids = Arrays.copyOf(level.ids, capacity);
+            level.parents = Arrays.copyOf(level.parents, capacity);
+            memoryContext.setBytes(retainedSize());
         }
 
         // Work backwards so a row is reachable only if it can complete a path of the target length.
@@ -179,23 +206,23 @@ public final class RecursiveStep
             Level previous = levels[buildLevel - 1];
             if (heads == null) {
                 // Pre-size the index for all distinct ids so no resize is needed during insertion.
-                int rows = current.ids.size();
+                int rows = current.size;
                 int capacity = arraySize(rows, DEFAULT_LOAD_FACTOR) + 1;
                 memoryContext.setBytes(retainedSize() + INDEX_SIZE + 2 * sizeOfIntArray(capacity) +
-                        sizeOfIntArray(rows) + sizeOfIntArray(previous.ids.size()));
+                        sizeOfIntArray(rows) + sizeOfIntArray(previous.size));
                 heads = new Int2IntOpenHashMap(rows);
                 current.nextMatch = new int[rows];
-                previous.firstMatch = new int[previous.ids.size()];
+                previous.firstMatch = new int[previous.size];
             }
-            if (indexPosition < current.ids.size()) {
+            if (indexPosition < current.size) {
                 int position = indexPosition++;
                 if (current.firstMatch == null || current.firstMatch[position] != 0) {
-                    current.nextMatch[position] = heads.put((int) current.ids.getLong(position), position + 1);
+                    current.nextMatch[position] = heads.put((int) current.ids[position], position + 1);
                 }
                 return;
             }
-            if (linkPosition < previous.ids.size()) {
-                long parent = previous.parents.getLong(linkPosition);
+            if (linkPosition < previous.size) {
+                long parent = previous.parents[linkPosition];
                 if (parent != NULL_ID) {
                     previous.firstMatch[linkPosition] = heads.get((int) parent);
                 }
@@ -203,6 +230,11 @@ public final class RecursiveStep
                 return;
             }
             heads = null;
+            // Only the root id and terminal row are needed once the links have been built.
+            previous.parents = EMPTY_ARRAY;
+            if (buildLevel < levels.length - 1) {
+                current.ids = EMPTY_ARRAY;
+            }
             indexPosition = 0;
             linkPosition = 0;
             buildLevel--;

@@ -59,6 +59,7 @@ import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.TransactionBuilder.transaction;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
@@ -98,7 +99,7 @@ public class TestRecursiveStep
                     default -> new TableStatistics(Estimate.of(6), ImmutableMap.of());
                 })
                 .withData(table -> switch (table.getTableName()) {
-                    case "wide" -> ImmutableList.<List<?>>builder()
+                    case "wide", "underestimated" -> ImmutableList.<List<?>>builder()
                             .add(ImmutableList.of(3, 2, 7), ImmutableList.of(1, -1, 1))
                             .addAll(nCopies(20_000, ImmutableList.of(2, 1, 2)))
                             .build();
@@ -173,6 +174,55 @@ public class TestRecursiveStep
     }
 
     @Test
+    public void testUnderestimatedInput()
+    {
+        // The connector estimates six rows but supplies 20,002. Capacity must follow actual input.
+        String query = QUERY.replace("nodes", "underestimated").replace("SELECT *", "SELECT count(*), sum(hops)");
+        Session session = assertions.sessionBuilder().setSystemProperty("query_max_memory_per_node", "128MB").build();
+        assertThat(searchFrom(plan(session, query)).whereIsInstanceOfAny(TableFunctionProcessorNode.class).findAll()).hasSize(2);
+        assertThat(assertions.query(session, query)).matches("VALUES (BIGINT '40001', BIGINT '60000')");
+        assertFallback(assertions.sessionBuilder().setSystemProperty("query_max_memory_per_node", "4MB").build(), query);
+    }
+
+    @Test
+    public void testMemoryReservationBeforeGrowth()
+    {
+        AtomicLong limit = new AtomicLong(Long.MAX_VALUE);
+        AtomicLong reserved = new AtomicLong();
+        AtomicLong peak = new AtomicLong();
+        TableFunctionDataProcessor processor = new RecursiveStep().getDataProcessor(SESSION, new RecursiveStep.Handle(1), bytes -> {
+            if (bytes > limit.get()) {
+                throw new IllegalStateException("insufficient memory");
+            }
+            peak.accumulateAndGet(bytes, Math::max);
+            reserved.set(bytes);
+        });
+        List<Optional<Page>> input = ImmutableList.of(Optional.of(rowPagesBuilder(INTEGER, INTEGER, INTEGER)
+                .row(0L, 3L, 1L)
+                .row(1L, 1L, null)
+                .buildPage()));
+        limit.set(reserved.get());
+        assertThatThrownBy(() -> processor.process(input)).hasMessage("insufficient memory");
+        limit.set(Long.MAX_VALUE);
+        assertThat(((Processed) processor.process(input)).isUsedInput()).isTrue();
+        RowPagesBuilder rows = rowPagesBuilder(INTEGER, INTEGER, INTEGER);
+        for (int i = 0; i < 64; i++) {
+            rows.row(1L, 2L, null);
+        }
+        List<Optional<Page>> more = ImmutableList.of(Optional.of(rows.buildPage()));
+        limit.set(reserved.get());
+        assertThatThrownBy(() -> processor.process(more)).hasMessage("insufficient memory");
+        limit.set(Long.MAX_VALUE);
+        assertThat(((Processed) processor.process(more)).isUsedInput()).isTrue();
+        assertThat(peak.get()).isGreaterThan(reserved.get());
+        limit.set(reserved.get());
+        assertThatThrownBy(() -> processor.process(null)).hasMessage("insufficient memory");
+        limit.set(Long.MAX_VALUE);
+        assertThat(processor.process(null)).isInstanceOf(Blocked.class);
+        assertThat(((Processed) processor.process(null)).getResult().getPositionCount()).isOne();
+    }
+
+    @Test
     public void testResumePastDeadPrefixes()
     {
         TableFunctionDataProcessor processor = new RecursiveStep().getDataProcessor(SESSION, new RecursiveStep.Handle(2), _ -> {});
@@ -229,13 +279,28 @@ public class TestRecursiveStep
         long buffered = memory.get();
         assertThat(buffered).isPositive();
         assertThat(processor.process(null)).isInstanceOf(Blocked.class);
-        assertThat(memory.get()).isGreaterThan(buffered);
+        assertThat(memory.get()).isLessThan(buffered);
         Page result = ((Processed) processor.process(null)).getResult();
         assertThat(result.getPositionCount()).isOne();
         assertThat(result.getBlock(0).isNull(0)).isTrue();
         assertThat(INTEGER.getInt(result.getBlock(1), 0)).isOne();
         assertThat(result.getBlock(2).isNull(0)).isTrue();
         assertThat(processor.process(null)).isSameAs(FINISHED);
+    }
+
+    @Test
+    public void testIncompatibleExecutionModes()
+    {
+        for (String property : ImmutableList.of("spill_enabled", "force_spilling_join", "resource_overcommit")) {
+            assertFallback(assertions.sessionBuilder().setSystemProperty(property, "true").build(), QUERY);
+        }
+        for (String policy : ImmutableList.of("QUERY", "TASK")) {
+            assertFallback(assertions.sessionBuilder().setSystemProperty("retry_policy", policy).build(), QUERY);
+        }
+        for (String distribution : ImmutableList.of("PARTITIONED", "BROADCAST")) {
+            assertFallback(assertions.sessionBuilder().setSystemProperty("join_distribution_type", distribution).build(), QUERY);
+        }
+        assertFallback(assertions.sessionBuilder().setSystemProperty("execution_policy", "all-at-once").build(), QUERY);
     }
 
     @Test
@@ -252,7 +317,9 @@ public class TestRecursiveStep
             assertFallback(assertions.getDefaultSession(), query);
         }
         assertFallback(assertions.sessionBuilder().setSystemProperty("join_max_broadcast_table_size", "1B").build(), QUERY);
-        assertFallback(assertions.sessionBuilder().setSystemProperty("query_max_memory", "5MB").build(), QUERY.replace("nodes", "wide"));
+        for (String property : ImmutableList.of("query_max_memory", "query_max_memory_per_node", "query_max_total_memory")) {
+            assertFallback(assertions.sessionBuilder().setSystemProperty(property, "16MB").build(), QUERY.replace("nodes", "wide"));
+        }
         QueryRunner runner = assertions.getQueryRunner();
         QualifiedObjectName table = new QualifiedObjectName("mock", "test", "nodes");
         String user = assertions.getDefaultSession().getUser();
