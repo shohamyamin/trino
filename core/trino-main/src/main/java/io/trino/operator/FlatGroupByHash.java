@@ -23,6 +23,7 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
+import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
@@ -52,6 +53,8 @@ public class FlatGroupByHash
     private final boolean processDictionary;
 
     private DictionaryLookBack dictionaryLookBack;
+    @Nullable
+    private TupleDictionaryCache tupleDictionaryCache;
 
     private long currentPageSizeInBytes;
 
@@ -119,6 +122,7 @@ public class FlatGroupByHash
                 flatHash.getEstimatedSize(),
                 currentPageSizeInBytes,
                 sizeOf(currentHashes),
+                tupleDictionaryCache == null ? 0 : tupleDictionaryCache.retainedSize(),
                 (dictionaryLookBack != null ? dictionaryLookBack.getRetainedSizeInBytes() : 0));
     }
 
@@ -133,6 +137,7 @@ public class FlatGroupByHash
     {
         currentHashes = null;
         dictionaryLookBack = null;
+        tupleDictionaryCache = null;
         Arrays.fill(currentBlocks, null);
         currentPageSizeInBytes = 0;
         flatHash.startReleasingOutput();
@@ -156,7 +161,7 @@ public class FlatGroupByHash
         }
 
         currentPageSizeInBytes = page.getRetainedSizeInBytes();
-        Block[] blocks = getBlocksFromPage(page);
+        Block[] blocks = getBlocksFromPage(page, false);
 
         if (isRunLengthEncoded(blocks)) {
             return new AddRunLengthEncodedPageWork(blocks);
@@ -179,7 +184,7 @@ public class FlatGroupByHash
         }
 
         currentPageSizeInBytes = page.getRetainedSizeInBytes();
-        Block[] blocks = getBlocksFromPage(page);
+        Block[] blocks = getBlocksFromPage(page, true);
 
         if (isRunLengthEncoded(blocks)) {
             return new GetRunLengthEncodedGroupIdsWork(blocks);
@@ -189,6 +194,9 @@ public class FlatGroupByHash
         }
         if (canProcessLowCardinalityDictionary(blocks)) {
             return new GetLowCardinalityDictionaryGroupIdsWork(blocks);
+        }
+        if (tupleDictionaryCache != null) {
+            return new GetTupleDictionaryGroupIdsWork(blocks, tupleDictionaryCache);
         }
 
         return new GetNonDictionaryGroupIdsWork(blocks);
@@ -220,14 +228,161 @@ public class FlatGroupByHash
         return currentHashes;
     }
 
-    private Block[] getBlocksFromPage(Page page)
+    private Block[] getBlocksFromPage(Page page, boolean cacheTupleIds)
     {
         Block[] blocks = currentBlocks;
         checkArgument(page.getChannelCount() == blocks.length);
+        // Only allocate a cross-page cache when dictionaries actually recur. currentBlocks
+        // already retains (and charges for) the dictionaries; the cache itself pins no page.
+        boolean reusable = cacheTupleIds && blocks.length > 1 && blocks.length <= 16 && blocks[0] != null;
         for (int i = 0; i < blocks.length; i++) {
-            blocks[i] = page.getBlock(i);
+            Block block = page.getBlock(i);
+            if (reusable && (!(block instanceof DictionaryBlock || block instanceof RunLengthEncodedBlock) ||
+                    blocks[i].getUnderlyingValueBlock() != block.getUnderlyingValueBlock())) {
+                reusable = false;
+            }
+            blocks[i] = block;
+        }
+        if (!reusable) {
+            tupleDictionaryCache = null;
+        }
+        else if (tupleDictionaryCache == null || !tupleDictionaryCache.matches(blocks)) {
+            tupleDictionaryCache = TupleDictionaryCache.create(blocks);
         }
         return blocks;
+    }
+
+    private static final class TupleDictionaryCache
+    {
+        private static final int INSTANCE_SIZE = instanceSize(TupleDictionaryCache.class);
+        private static final int MAX_COMBINATIONS = 512 * 1024;
+
+        private final int[] representatives;
+        private final int[] channels;
+        private final int[] groupIds;
+
+        private TupleDictionaryCache(int[] representatives, int[] channels, int combinations)
+        {
+            this.representatives = representatives;
+            this.channels = channels;
+            groupIds = new int[combinations];
+        }
+
+        @Nullable
+        public static TupleDictionaryCache create(Block[] blocks)
+        {
+            int[] representatives = new int[blocks.length];
+            int[] channels = new int[blocks.length];
+            int count = 0;
+            long combinations = 1;
+            boolean sharedIds = false;
+            for (int i = 0; i < blocks.length; i++) {
+                if (blocks[i] instanceof RunLengthEncodedBlock) {
+                    representatives[i] = -1;
+                    continue;
+                }
+                DictionaryBlock dictionary = (DictionaryBlock) blocks[i];
+                representatives[i] = i;
+                for (int j = 0; j < count; j++) {
+                    DictionaryBlock candidate = (DictionaryBlock) blocks[channels[j]];
+                    if (candidate.getDictionarySourceId().equals(dictionary.getDictionarySourceId()) && sameIds(candidate, dictionary)) {
+                        representatives[i] = channels[j];
+                        sharedIds = true;
+                        break;
+                    }
+                }
+                if (representatives[i] == i) {
+                    channels[count++] = i;
+                    combinations *= dictionary.getDictionary().getPositionCount();
+                    if (combinations > MAX_COMBINATIONS) {
+                        return null;
+                    }
+                }
+            }
+            return sharedIds ? new TupleDictionaryCache(representatives, Arrays.copyOf(channels, count), (int) combinations) : null;
+        }
+
+        public boolean matches(Block[] blocks)
+        {
+            for (int i = 0; i < blocks.length; i++) {
+                int representative = representatives[i];
+                if (representative == -1) {
+                    if (!(blocks[i] instanceof RunLengthEncodedBlock)) {
+                        return false;
+                    }
+                }
+                else if (!(blocks[i] instanceof DictionaryBlock dictionary) ||
+                        (representative != i && !sameIds((DictionaryBlock) blocks[representative], dictionary))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // getPositions can remap each dictionary independently without changing its source ID.
+        private static boolean sameIds(DictionaryBlock left, DictionaryBlock right)
+        {
+            int leftOffset = left.getRawIdsOffset();
+            int rightOffset = right.getRawIdsOffset();
+            return (left.getRawIds() == right.getRawIds() && leftOffset == rightOffset) ||
+                    Arrays.equals(left.getRawIds(),
+                            leftOffset,
+                            leftOffset + left.getPositionCount(),
+                            right.getRawIds(),
+                            rightOffset,
+                            rightOffset + right.getPositionCount());
+        }
+
+        public long retainedSize()
+        {
+            return INSTANCE_SIZE + sizeOf(representatives) + sizeOf(channels) + sizeOf(groupIds);
+        }
+    }
+
+    @VisibleForTesting
+    class GetTupleDictionaryGroupIdsWork
+            implements Work<int[]>
+    {
+        private final Block[] blocks;
+        private final TupleDictionaryCache cache;
+        private final int[] result;
+        private int position;
+
+        GetTupleDictionaryGroupIdsWork(Block[] blocks, TupleDictionaryCache cache)
+        {
+            this.blocks = blocks;
+            this.cache = cache;
+            result = new int[blocks[0].getPositionCount()];
+        }
+
+        @Override
+        public boolean process()
+        {
+            for (; position < result.length; position++) {
+                int combination = 0;
+                for (int channel : cache.channels) {
+                    DictionaryBlock block = (DictionaryBlock) blocks[channel];
+                    combination = combination * block.getDictionary().getPositionCount() + block.getId(position);
+                }
+                int entry = cache.groupIds[combination];
+                if (entry == 0) {
+                    if (!flatHash.ensureAvailableCapacity(1)) {
+                        return false;
+                    }
+                    entry = putIfAbsent(blocks, position) + 1;
+                    cache.groupIds[combination] = entry;
+                }
+                result[position] = entry - 1;
+            }
+            return true;
+        }
+
+        @Override
+        public int[] getResult()
+        {
+            checkState(position == result.length);
+            return result;
+        }
     }
 
     private void updateDictionaryLookBack(Block dictionary)

@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.join.JoinBridge;
 import io.trino.operator.join.LookupSource;
@@ -27,6 +28,7 @@ import io.trino.spi.type.Type;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -49,6 +51,10 @@ public final class PartitionedLookupSourceFactory
     private final List<Type> hashChannelTypes;
     private final boolean outer;
     private final NullSafeHashCompiler hashCompiler;
+    private final Optional<FlatHashStrategyCompiler> dictionaryCompiler;
+
+    @GuardedBy("this")
+    private Optional<BuildDictionary> buildDictionary = Optional.empty();
 
     @GuardedBy("this")
     private final Supplier<LookupSource>[] partitions;
@@ -69,7 +75,13 @@ public final class PartitionedLookupSourceFactory
 
     public PartitionedLookupSourceFactory(List<Type> types, List<Type> outputTypes, List<Type> hashChannelTypes, int partitionCount, boolean outer, NullSafeHashCompiler hashCompiler)
     {
+        this(types, outputTypes, hashChannelTypes, partitionCount, outer, hashCompiler, Optional.empty());
+    }
+
+    public PartitionedLookupSourceFactory(List<Type> types, List<Type> outputTypes, List<Type> hashChannelTypes, int partitionCount, boolean outer, NullSafeHashCompiler hashCompiler, Optional<FlatHashStrategyCompiler> dictionaryCompiler)
+    {
         checkArgument(Integer.bitCount(partitionCount) == 1, "partitionCount must be a power of 2");
+        checkArgument(dictionaryCompiler.isEmpty() || (partitionCount == 1 && !outer), "Dictionary requires a single non-outer build");
 
         this.types = ImmutableList.copyOf(requireNonNull(types, "types is null"));
         this.outputTypes = ImmutableList.copyOf(requireNonNull(outputTypes, "outputTypes is null"));
@@ -79,6 +91,17 @@ public final class PartitionedLookupSourceFactory
         this.partitions = (Supplier<LookupSource>[]) new Supplier<?>[partitionCount];
         this.outer = outer;
         this.hashCompiler = hashCompiler;
+        this.dictionaryCompiler = dictionaryCompiler;
+    }
+
+    Optional<FlatHashStrategyCompiler> dictionaryCompiler()
+    {
+        return dictionaryCompiler;
+    }
+
+    synchronized Optional<BuildDictionary> buildDictionary()
+    {
+        return buildDictionary;
     }
 
     public List<Type> getTypes()
@@ -136,6 +159,11 @@ public final class PartitionedLookupSourceFactory
 
     public ListenableFuture<Void> lendPartitionLookupSource(int partitionIndex, Supplier<LookupSource> partitionLookupSource)
     {
+        return lendPartitionLookupSource(partitionIndex, partitionLookupSource, Optional.empty());
+    }
+
+    ListenableFuture<Void> lendPartitionLookupSource(int partitionIndex, Supplier<LookupSource> partitionLookupSource, Optional<BuildDictionary> dictionary)
+    {
         requireNonNull(partitionLookupSource, "partitionLookupSource is null");
 
         boolean completed;
@@ -146,6 +174,7 @@ public final class PartitionedLookupSourceFactory
             }
 
             checkState(partitions[partitionIndex] == null, "Partition already set");
+            buildDictionary = dictionary;
             partitions[partitionIndex] = partitionLookupSource;
             partitionsSet++;
             completed = (partitionsSet == partitions.length);
@@ -222,6 +251,7 @@ public final class PartitionedLookupSourceFactory
         synchronized (this) {
             // Remove out references to partitions to actually free memory
             Arrays.fill(partitions, null);
+            buildDictionary = Optional.empty();
             lookupSourceSupplier = null;
         }
     }

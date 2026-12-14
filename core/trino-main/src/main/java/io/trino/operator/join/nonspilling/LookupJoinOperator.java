@@ -76,6 +76,7 @@ public class LookupJoinOperator
                 joinType,
                 outputSingleMatch,
                 joinProbeFactory,
+                lookupSourceFactory,
                 lookupSourceFuture,
                 statisticsCounter);
         WorkProcessor<Page> probePages = sourcePages;

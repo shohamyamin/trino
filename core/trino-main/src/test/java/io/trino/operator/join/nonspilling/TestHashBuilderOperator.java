@@ -17,11 +17,17 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.operator.DriverContext;
+import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.TaskContext;
+import io.trino.operator.WorkProcessor;
+import io.trino.operator.join.JoinStatisticsCounter;
+import io.trino.operator.join.nonspilling.JoinProbe.JoinProbeFactory;
 import io.trino.spi.Page;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -44,11 +50,18 @@ import static io.airlift.slice.SizeOf.sizeOfBooleanArray;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SequencePageBuilder.createSequencePage;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createIntsBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
+import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
+import static io.trino.operator.join.JoinType.INNER;
 import static io.trino.operator.join.nonspilling.HashBuilderOperator.State.CLOSED;
 import static io.trino.operator.join.nonspilling.HashBuilderOperator.State.CONSUMING_INPUT;
 import static io.trino.operator.join.nonspilling.HashBuilderOperator.State.LOOKUP_SOURCE_BUILT;
+import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -81,6 +94,102 @@ public class TestHashBuilderOperator
             scheduledExecutor.shutdownNow();
             scheduledExecutor = null;
         }
+    }
+
+    @Test
+    public void testDictionaryBuildWithDuplicateKeysAndNullLabels()
+    {
+        DriverContext driver = TestingTaskContext.builder(executor, scheduledExecutor, TEST_SESSION).build()
+                .addPipelineContext(0, false, false, false)
+                .addDriverContext();
+        OperatorContext context = driver.addOperatorContext(0, new PlanNodeId("0"), "build");
+        TypeOperators operators = new TypeOperators();
+        NullSafeHashCompiler compiler = new NullSafeHashCompiler(operators);
+        List<Type> outputTypes = ImmutableList.of(VARCHAR, INTEGER);
+        PartitionedLookupSourceFactory factory = new PartitionedLookupSourceFactory(
+                ImmutableList.of(INTEGER, VARCHAR, INTEGER),
+                outputTypes,
+                ImmutableList.of(INTEGER),
+                1,
+                false,
+                compiler,
+                Optional.of(new FlatHashStrategyCompiler(operators, compiler)));
+        JoinProbeFactory probeFactory = new JoinProbeFactory(ImmutableList.of(), ImmutableList.of(0), false, createPagePrefixHashGenerator(ImmutableList.of(INTEGER), compiler));
+        try (HashBuilderOperator build = new HashBuilderOperator(
+                context,
+                factory,
+                0,
+                ImmutableList.of(1, 2),
+                ImmutableList.of(0),
+                Optional.empty(),
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                10,
+                new PagesIndex.TestingFactory(false),
+                defaultHashArraySizeSupplier());
+                PageJoiner joiner = new PageJoiner(
+                        driver.addOperatorContext(1, new PlanNodeId("1"), "probe"),
+                        outputTypes,
+                        INNER,
+                        false,
+                        probeFactory,
+                        factory,
+                        factory.createLookupSource(),
+                        new JoinStatisticsCounter(INNER))) {
+            build.addInput(new Page(createIntsBlock(1, 2), createStringsBlock("a", null), createIntsBlock(null, 3)));
+            build.addInput(new Page(createIntsBlock(1, 3), createStringsBlock("a", "a"), createIntsBlock(null, 4)));
+            build.addInput(new Page(
+                    RunLengthEncodedBlock.create(createIntsBlock(4), MAX_BATCH_SIZE + 1),
+                    RunLengthEncodedBlock.create(createStringsBlock("a"), MAX_BATCH_SIZE + 1),
+                    RunLengthEncodedBlock.create(createIntsBlock(4), MAX_BATCH_SIZE + 1)));
+            build.finish();
+            BuildDictionary dictionary = factory.buildDictionary().orElseThrow();
+            assertThat(dictionary.values(0).getPositionCount()).isEqualTo(3);
+            assertThat(dictionary.id(0)).isEqualTo(dictionary.id(2));
+            assertThat(dictionary.id(0)).isNotEqualTo(dictionary.id(3));
+
+            WorkProcessor<Page> output = WorkProcessor.of(
+                    new Page(createIntsBlock(1, 2, null, 3, 9)),
+                    new Page(RunLengthEncodedBlock.create(createIntsBlock(2), 20)),
+                    new Page(RunLengthEncodedBlock.create(createIntsBlock(4), 2))).transform(joiner);
+            assertThat(output.process()).isTrue();
+            Page page = output.getResult();
+            assertThat(page.getPositionCount()).isEqualTo(4);
+            DictionaryBlock names = (DictionaryBlock) page.getBlock(0);
+            DictionaryBlock numbers = (DictionaryBlock) page.getBlock(1);
+            assertThat(names.getRawIds()).isSameAs(numbers.getRawIds()).containsExactly(0, 0, 1, 2);
+            assertThat(names.isNull(2)).isTrue();
+            assertThat(numbers.isNull(0)).isTrue();
+            assertThat(INTEGER.getInt(numbers, 3)).isEqualTo(4);
+
+            assertThat(output.process()).isTrue();
+            Page repeated = output.getResult();
+            assertThat(repeated.getPositionCount()).isEqualTo(20);
+            assertThat(repeated.getBlock(0)).isInstanceOf(RunLengthEncodedBlock.class);
+            assertThat(repeated.getBlock(0).isNull(19)).isTrue();
+            assertThat(INTEGER.getInt(repeated.getBlock(1), 19)).isEqualTo(3);
+            int rows = 0;
+            while (output.process() && !output.isFinished()) {
+                Page batch = output.getResult();
+                assertThat(batch.getPositionCount()).isLessThanOrEqualTo(MAX_BATCH_SIZE);
+                rows += batch.getPositionCount();
+            }
+            assertThat(rows).isEqualTo(2 * (MAX_BATCH_SIZE + 1));
+            assertThat(names.getRawIds()).containsExactly(0, 0, 1, 2);
+        }
+        factory.destroy();
+        assertThat(factory.buildDictionary()).isEmpty();
+    }
+
+    @Test
+    public void testDictionaryFallback()
+    {
+        TypeOperators operators = new TypeOperators();
+        FlatHashStrategyCompiler compiler = new FlatHashStrategyCompiler(operators, new NullSafeHashCompiler(operators));
+        PagesIndex index = new PagesIndex.TestingFactory(false).newPagesIndex(ImmutableList.of(BIGINT, VARCHAR), 5000);
+        index.addPage(createSequencePage(ImmutableList.of(BIGINT, VARCHAR), 5000));
+        assertThat(BuildDictionary.create(index, ImmutableList.of(0), compiler)).isEmpty();
+        assertThat(BuildDictionary.create(index, ImmutableList.of(1), compiler)).isEmpty();
     }
 
     @Test

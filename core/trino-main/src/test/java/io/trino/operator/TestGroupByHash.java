@@ -21,6 +21,7 @@ import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.DictionaryId;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
@@ -39,9 +40,12 @@ import java.util.stream.IntStream;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.operator.GroupByHash.shouldCacheHashValue;
 import static io.trino.operator.UpdateMemory.NOOP;
+import static io.trino.spi.block.DictionaryBlock.createProjectedDictionaryBlock;
+import static io.trino.spi.block.DictionaryId.randomDictionaryId;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -78,6 +82,70 @@ public class TestGroupByHash
                         updateMemory);
             };
         }
+    }
+
+    @Test
+    public void testTupleDictionaryReplacementAndIndependentRemapping()
+    {
+        TypeOperators operators = new TypeOperators();
+        GroupByHash hash = new FlatGroupByHash(
+                ImmutableList.of(VARCHAR, VARCHAR, VARCHAR),
+                false,
+                8,
+                true,
+                new FlatHashStrategyCompiler(operators, new NullSafeHashCompiler(operators)),
+                NOOP);
+        DictionaryId source = randomDictionaryId();
+        int[] ids = {0, 1, 0, 1};
+        Block names = createProjectedDictionaryBlock(4, createStringsBlock("a", "b"), ids, source);
+        Block labels = createProjectedDictionaryBlock(4, createStringsBlock(null, "y"), ids, source);
+        Block stores = DictionaryBlock.create(4, createStringsBlock("s", "t"), new int[] {0, 0, 1, 1});
+        assertThat(getGroupIds(hash, new Page(names, labels, stores))).containsExactly(0, 1, 2, 3);
+        Work<int[]> work = hash.getGroupIds(new Page(names, labels, stores));
+        assertThat(work).isInstanceOf(FlatGroupByHash.GetTupleDictionaryGroupIdsWork.class);
+        assertThat(work.process()).isTrue();
+        assertThat(work.getResult()).containsExactly(0, 1, 2, 3);
+
+        int[] reverse = {3, 2, 1, 0};
+        Block remappedNames = names.getPositions(reverse, 0, 4);
+        Block remappedLabels = labels.getPositions(reverse, 0, 4);
+        assertThat(getGroupIds(hash, new Page(remappedNames, remappedLabels, stores))).containsExactly(1, 0, 3, 2);
+        Block replaced = createProjectedDictionaryBlock(4, createStringsBlock(null, "z"), ids, source);
+        assertThat(getGroupIds(hash, new Page(names, replaced, stores))).containsExactly(0, 4, 2, 5);
+        assertThat(getGroupIds(hash, new Page(names, labels, stores))).containsExactly(0, 1, 2, 3);
+        assertThat(getGroupIds(hash, new Page(names, labels, stores))).containsExactly(0, 1, 2, 3);
+        assertThat(getGroupIds(hash, new Page(names, remappedLabels, stores))).containsExactly(6, 7, 8, 9);
+        assertThat(getGroupIds(hash, new Page(names, labels, stores))).containsExactly(0, 1, 2, 3);
+        assertThat(hash.getGroupCount()).isEqualTo(10);
+    }
+
+    @Test
+    public void testTupleDictionaryYieldAndRelease()
+    {
+        AtomicInteger attempts = new AtomicInteger();
+        TypeOperators operators = new TypeOperators();
+        GroupByHash hash = new FlatGroupByHash(
+                ImmutableList.of(VARCHAR, VARCHAR),
+                false,
+                1,
+                true,
+                new FlatHashStrategyCompiler(operators, new NullSafeHashCompiler(operators)),
+                () -> attempts.getAndIncrement() > 0);
+        Block values = createStringSequenceBlock(0, 20);
+        DictionaryId source = randomDictionaryId();
+        int[] ids = IntStream.range(0, 20).toArray();
+        Block first = createProjectedDictionaryBlock(20, values, ids, source);
+        Block second = createProjectedDictionaryBlock(20, values, ids, source);
+        assertThat(getGroupIds(hash, new Page(first.getRegion(0, 2), second.getRegion(0, 2)))).containsExactly(0, 1);
+
+        Work<int[]> work = hash.getGroupIds(new Page(first, second));
+        assertThat(work).isInstanceOf(FlatGroupByHash.GetTupleDictionaryGroupIdsWork.class);
+        assertThat(work.process()).isFalse();
+        assertThat(work.process()).isTrue();
+        assertThat(work.getResult()).containsExactly(ids);
+        long retained = hash.getEstimatedSize();
+        hash.startReleasingOutput();
+        assertThat(hash.getEstimatedSize()).isLessThan(retained);
     }
 
     @Test

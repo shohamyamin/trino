@@ -22,10 +22,15 @@ import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.GroupedJoin;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
+import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
+import io.trino.sql.planner.iterative.rule.test.RuleAssert;
+import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.Test;
@@ -33,20 +38,29 @@ import org.junit.jupiter.api.Test;
 import java.util.Optional;
 
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregationFunction;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.any;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.singleGroupingSet;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.iterative.rule.test.PlanBuilder.aggregation;
 import static io.trino.sql.planner.plan.AggregationNode.Step.INTERMEDIATE;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
+import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
+import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static java.lang.Double.NaN;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPushPartialAggregationThroughJoin
         extends BaseRuleTest
@@ -56,6 +70,66 @@ public class TestPushPartialAggregationThroughJoin
 
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
+
+    @Test
+    public void testAvoidSerializingUnreducedDecimalProbe()
+    {
+        decimalStar(100).doesNotFire();
+        decimalStar(2).matches(node(AggregationNode.class,
+                project(node(JoinNode.class,
+                        node(AggregationNode.class, node(JoinNode.class, any(), any())),
+                        any()))));
+    }
+
+    private RuleAssert decimalStar(double distinctKeys)
+    {
+        PlanNodeId factId = new PlanNodeId("fact");
+        Symbol firstKey = new Symbol(INTEGER, "first_key");
+        Symbol secondKey = new Symbol(INTEGER, "second_key");
+        Symbol firstLabel = new Symbol(VARCHAR, "first_label");
+        SymbolStatsEstimate keyStats = new SymbolStatsEstimate(NaN, NaN, 0, NaN, distinctKeys);
+        return tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+                .overrideStats(factId.toString(), new PlanNodeStatsEstimate(1000, ImmutableMap.of(firstKey, keyStats, secondKey, keyStats)))
+                .overrideStats(CHILD_ID.toString(), new PlanNodeStatsEstimate(1000, ImmutableMap.of(firstLabel, keyStats, secondKey, keyStats)))
+                .overrideStats(JOIN_ID.toString(), new PlanNodeStatsEstimate(1000, ImmutableMap.of()))
+                .on(p -> {
+                    Symbol amount = p.symbol("amount", createDecimalType(10, 2));
+                    Symbol firstId = p.symbol("first_id", INTEGER);
+                    Symbol secondId = p.symbol("second_id", INTEGER);
+                    Symbol secondLabel = p.symbol("second_label", INTEGER);
+                    JoinNode first = p.join(
+                            CHILD_ID,
+                            INNER,
+                            p.values(factId, firstKey, secondKey, amount),
+                            p.values(firstId, firstLabel),
+                            ImmutableList.of(new EquiJoinClause(firstKey, firstId)),
+                            ImmutableList.of(amount, secondKey),
+                            ImmutableList.of(firstLabel),
+                            Optional.empty(),
+                            Optional.of(REPLICATED),
+                            ImmutableMap.of());
+                    JoinNode second = p.join(
+                            JOIN_ID,
+                            INNER,
+                            first,
+                            p.values(secondId, secondLabel),
+                            ImmutableList.of(new EquiJoinClause(secondKey, secondId)),
+                            ImmutableList.of(amount, firstLabel),
+                            ImmutableList.of(secondLabel),
+                            Optional.empty(),
+                            Optional.of(REPLICATED),
+                            ImmutableMap.of());
+                    AggregationNode aggregation = p.aggregation(builder -> builder.source(second)
+                            .addAggregation(p.symbol("state", VARBINARY), aggregation("sum", ImmutableList.of(amount.toSymbolReference())), ImmutableList.of(amount.type()))
+                            .singleGroupingSet(firstLabel, secondLabel)
+                            .step(PARTIAL)
+                            .exchangeInputAggregation(true));
+                    assertThat(GroupedJoin.findBuildLabelJoins(aggregation, Lookup.noLookup())).hasSize(2);
+                    AggregationNode partitioned = (AggregationNode) aggregation.replaceChildren(ImmutableList.of(second.withDistributionType(PARTITIONED)));
+                    assertThat(GroupedJoin.findBuildLabelJoins(partitioned, Lookup.noLookup())).isEmpty();
+                    return aggregation;
+                });
+    }
 
     @Test
     public void testPushesPartialAggregationThroughJoinToLeftChildWithoutProjection()

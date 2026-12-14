@@ -15,6 +15,7 @@ package io.trino.operator.join.nonspilling;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.DriverYieldSignal;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.WorkProcessor;
@@ -33,6 +34,7 @@ import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
 import static io.airlift.concurrent.MoreFutures.getDone;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.operator.WorkProcessor.TransformationState.blocked;
 import static io.trino.operator.WorkProcessor.TransformationState.finished;
 import static io.trino.operator.WorkProcessor.TransformationState.needsMoreData;
@@ -40,12 +42,15 @@ import static io.trino.operator.WorkProcessor.TransformationState.ofResult;
 import static io.trino.operator.WorkProcessor.TransformationState.yielded;
 import static io.trino.operator.join.JoinType.FULL_OUTER;
 import static io.trino.operator.join.JoinType.PROBE_OUTER;
+import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static java.util.Objects.requireNonNull;
 
 public class PageJoiner
         implements WorkProcessor.Transformation<Page, Page>, Closeable
 {
     private final JoinProbeFactory joinProbeFactory;
+    private final PartitionedLookupSourceFactory lookupSourceFactory;
+    private final LocalMemoryContext localMemoryContext;
     private final ListenableFuture<LookupSource> lookupSourceFuture;
     private final JoinStatisticsCounter statisticsCounter;
     private final DriverYieldSignal yieldSignal;
@@ -67,10 +72,13 @@ public class PageJoiner
             JoinType joinType,
             boolean outputSingleMatch,
             JoinProbeFactory joinProbeFactory,
+            PartitionedLookupSourceFactory lookupSourceFactory,
             ListenableFuture<LookupSource> lookupSource,
             JoinStatisticsCounter statisticsCounter)
     {
         this.joinProbeFactory = requireNonNull(joinProbeFactory, "joinProbeFactory is null");
+        this.lookupSourceFactory = requireNonNull(lookupSourceFactory, "lookupSourceFactory is null");
+        this.localMemoryContext = operatorContext.localUserMemoryContext();
         this.lookupSourceFuture = requireNonNull(lookupSource, "lookupSource is null");
         this.statisticsCounter = requireNonNull(statisticsCounter, "statisticsCounter is null");
         this.yieldSignal = operatorContext.getDriverContext().getYieldSignal();
@@ -85,6 +93,10 @@ public class PageJoiner
     public void close()
     {
         pageBuilder.reset();
+        if (lookupSourceFactory.dictionaryCompiler().isPresent()) {
+            pageBuilder.setBuildDictionary(null);
+            localMemoryContext.setBytes(0);
+        }
         addSuccessCallback(lookupSourceFuture, LookupSource::close);
     }
 
@@ -104,6 +116,11 @@ public class PageJoiner
             }
 
             lookupSource = requireNonNull(getDone(lookupSourceFuture));
+            lookupSourceFactory.buildDictionary().ifPresent(dictionary -> {
+                if (localMemoryContext.trySetBytes(sizeOfIntArray(MAX_BATCH_SIZE))) {
+                    pageBuilder.setBuildDictionary(dictionary);
+                }
+            });
             statisticsCounter.updateLookupSourcePositions(lookupSource.getJoinPositionCount());
         }
         if (probe == null) {
@@ -167,8 +184,8 @@ public class PageJoiner
             return false;
         }
 
-        if (probe.getPosition() != 0) {
-            // RLE probe can be handled only after first row is processed
+        if (probe.getPosition() != 0 || joinSourcePositions > pageBuilder.getPositionCount()) {
+            // The first row must be complete and none of its matches flushed in a previous page.
             return false;
         }
 

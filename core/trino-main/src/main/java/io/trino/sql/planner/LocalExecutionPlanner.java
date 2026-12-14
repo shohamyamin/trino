@@ -214,6 +214,7 @@ import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
+import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.optimizations.IndexJoinOptimizer;
 import io.trino.sql.planner.plan.AdaptivePlanNode;
 import io.trino.sql.planner.plan.AggregationNode;
@@ -290,6 +291,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -894,6 +896,7 @@ public class LocalExecutionPlanner
     {
         private final Session session;
         private final IrExpressionEvaluator evaluator;
+        private final Set<PlanNodeId> dictionaryJoins = new HashSet<>();
 
         private Visitor(Session session)
         {
@@ -1984,6 +1987,11 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitAggregation(AggregationNode node, LocalExecutionPlanContext context)
         {
+            if (!isSpillEnabled(session) && !isForceSpillingOperator(session)) {
+                for (JoinNode join : GroupedJoin.findBuildLabelJoins(node, Lookup.noLookup())) {
+                    dictionaryJoins.add(join.getId());
+                }
+            }
             PhysicalOperation source = node.getSource().accept(this, context);
 
             if (node.getGroupingKeys().isEmpty()) {
@@ -3060,7 +3068,8 @@ public class LocalExecutionPlanner
                                         .collect(toImmutableList()),
                                 partitionCount,
                                 buildOuter,
-                                hashCompiler),
+                                hashCompiler,
+                                !partitioned && partitionCount == 1 && dictionaryJoins.contains(node.getId()) ? Optional.of(hashStrategyCompiler) : Optional.empty()),
                         buildOutputTypes);
 
                 localDynamicFilter.ifPresent(filter -> abandonDynamicFilterWhenBuildNotNeeded(filter, partitioned, lookupSourceFactory));
