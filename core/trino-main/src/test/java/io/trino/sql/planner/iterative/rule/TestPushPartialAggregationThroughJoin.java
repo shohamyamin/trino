@@ -22,10 +22,8 @@ import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Reference;
-import io.trino.sql.planner.GroupedJoin;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
-import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
 import io.trino.sql.planner.iterative.rule.test.RuleAssert;
 import io.trino.sql.planner.plan.AggregationNode;
@@ -56,11 +54,9 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.iterative.rule.test.PlanBuilder.aggregation;
 import static io.trino.sql.planner.plan.AggregationNode.Step.INTERMEDIATE;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
-import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static java.lang.Double.NaN;
-import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPushPartialAggregationThroughJoin
         extends BaseRuleTest
@@ -72,10 +68,9 @@ public class TestPushPartialAggregationThroughJoin
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
 
     @Test
-    public void testAvoidSerializingUnreducedDecimalProbe()
+    public void testPushDecimalPartialWithPossiblyCorrelatedKeys()
     {
-        decimalStar(100).doesNotFire();
-        decimalStar(2).matches(node(AggregationNode.class,
+        decimalStar(100).matches(node(AggregationNode.class,
                 project(node(JoinNode.class,
                         node(AggregationNode.class, node(JoinNode.class, any(), any())),
                         any()))));
@@ -119,15 +114,11 @@ public class TestPushPartialAggregationThroughJoin
                             Optional.empty(),
                             Optional.of(REPLICATED),
                             ImmutableMap.of());
-                    AggregationNode aggregation = p.aggregation(builder -> builder.source(second)
+                    return p.aggregation(builder -> builder.source(second)
                             .addAggregation(p.symbol("state", VARBINARY), aggregation("sum", ImmutableList.of(amount.toSymbolReference())), ImmutableList.of(amount.type()))
                             .singleGroupingSet(firstLabel, secondLabel)
                             .step(PARTIAL)
                             .exchangeInputAggregation(true));
-                    assertThat(GroupedJoin.findBuildLabelJoins(aggregation, Lookup.noLookup())).hasSize(2);
-                    AggregationNode partitioned = (AggregationNode) aggregation.replaceChildren(ImmutableList.of(second.withDistributionType(PARTITIONED)));
-                    assertThat(GroupedJoin.findBuildLabelJoins(partitioned, Lookup.noLookup())).isEmpty();
-                    return aggregation;
                 });
     }
 

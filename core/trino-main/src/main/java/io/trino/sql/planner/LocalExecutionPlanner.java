@@ -214,7 +214,6 @@ import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
-import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.optimizations.IndexJoinOptimizer;
 import io.trino.sql.planner.plan.AdaptivePlanNode;
 import io.trino.sql.planner.plan.AggregationNode;
@@ -1987,10 +1986,10 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitAggregation(AggregationNode node, LocalExecutionPlanContext context)
         {
-            if (!isSpillEnabled(session) && !isForceSpillingOperator(session)) {
-                for (JoinNode join : GroupedJoin.findBuildLabelJoins(node, Lookup.noLookup())) {
-                    dictionaryJoins.add(join.getId());
-                }
+            boolean spillEnabled = isSpillEnabled(session);
+            List<JoinNode> groupedJoins = useSpillingJoinOperator(spillEnabled, session) ? ImmutableList.of() : GroupedJoin.findBuildLabelJoins(node);
+            for (JoinNode join : groupedJoins) {
+                dictionaryJoins.add(join.getId());
             }
             PhysicalOperation source = node.getSource().accept(this, context);
 
@@ -1998,10 +1997,11 @@ public class LocalExecutionPlanner
                 return planGlobalAggregation(node, source, context);
             }
 
-            boolean spillEnabled = isSpillEnabled(session);
             DataSize unspillMemoryLimit = getAggregationOperatorUnspillMemoryLimit(session);
 
-            return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, context);
+            // Planning the builds removes joins that do not have a single replicated partition.
+            boolean cacheTupleIds = !groupedJoins.isEmpty() && groupedJoins.stream().allMatch(join -> dictionaryJoins.contains(join.getId()));
+            return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, cacheTupleIds, context);
         }
 
         @Override
@@ -2984,6 +2984,9 @@ public class LocalExecutionPlanner
             List<Type> buildTypes = buildSource.getTypes();
             int operatorId = buildContext.getNextOperatorId();
             boolean partitioned = !isBuildSideReplicated(node);
+            if (partitioned || partitionCount != 1) {
+                dictionaryJoins.remove(node.getId());
+            }
             Optional<LocalDynamicFilterConsumer> localDynamicFilter = createDynamicFilter(buildSource, node, context, localDynamicFilters, partitioned);
             if (localDynamicFilter.isPresent()) {
                 buildSource = createDynamicFilterSourceOperatorFactory(
@@ -3069,7 +3072,7 @@ public class LocalExecutionPlanner
                                 partitionCount,
                                 buildOuter,
                                 hashCompiler,
-                                !partitioned && partitionCount == 1 && dictionaryJoins.contains(node.getId()) ? Optional.of(hashStrategyCompiler) : Optional.empty()),
+                                dictionaryJoins.contains(node.getId()) ? Optional.of(hashStrategyCompiler) : Optional.empty()),
                         buildOutputTypes);
 
                 localDynamicFilter.ifPresent(filter -> abandonDynamicFilterWhenBuildNotNeeded(filter, partitioned, lookupSourceFactory));
@@ -4062,6 +4065,7 @@ public class LocalExecutionPlanner
                 PhysicalOperation source,
                 boolean spillEnabled,
                 DataSize unspillMemoryLimit,
+                boolean cacheTupleIds,
                 LocalExecutionPlanContext context)
         {
             ImmutableMap.Builder<Symbol, Integer> mappings = ImmutableMap.builder();
@@ -4082,6 +4086,9 @@ public class LocalExecutionPlanner
                     mappings,
                     10_000,
                     Optional.of(maxPartialAggregationMemorySize));
+            if (cacheTupleIds && operatorFactory instanceof HashAggregationOperatorFactory hashAggregation) {
+                hashAggregation.enableTupleDictionaryCache();
+            }
             return new PhysicalOperation(operatorFactory, mappings.buildOrThrow(), source);
         }
 

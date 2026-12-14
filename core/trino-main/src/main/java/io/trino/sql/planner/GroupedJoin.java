@@ -14,10 +14,7 @@
 package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableList;
-import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.VarcharType;
-import io.trino.sql.ir.Reference;
-import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
@@ -28,19 +25,17 @@ import java.util.Optional;
 import java.util.Set;
 
 import static io.trino.spi.type.IntegerType.INTEGER;
-import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.sql.planner.plan.AggregationNode.Step.INTERMEDIATE;
-import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 
-public final class GroupedJoin
+final class GroupedJoin
 {
     private GroupedJoin() {}
 
-    public static List<JoinNode> findBuildLabelJoins(AggregationNode aggregation, Lookup lookup)
+    public static List<JoinNode> findBuildLabelJoins(AggregationNode aggregation)
     {
-        if ((aggregation.getStep() != INTERMEDIATE && !isWideningPartial(aggregation)) ||
+        if (aggregation.getStep() != INTERMEDIATE ||
                 aggregation.isStreamable() || aggregation.getGroupingSetCount() != 1 || aggregation.getAggregations().isEmpty() ||
                 aggregation.getGroupingKeys().size() < 2 || aggregation.getGroupingKeys().size() > 16 ||
                 aggregation.getGroupingKeys().stream().anyMatch(key -> key.type() != INTEGER && !(key.type() instanceof VarcharType))) {
@@ -49,7 +44,7 @@ public final class GroupedJoin
 
         Set<Symbol> remaining = new HashSet<>(aggregation.getGroupingKeys());
         ImmutableList.Builder<JoinNode> joins = ImmutableList.builder();
-        PlanNode source = lookup.resolve(aggregation.getSource());
+        PlanNode source = aggregation.getSource();
         while (source instanceof JoinNode join && !remaining.isEmpty()) {
             if (join.getType() != INNER || !join.getDistributionType().equals(Optional.of(REPLICATED)) ||
                     join.getCriteria().isEmpty() || join.getFilter().isPresent() ||
@@ -58,7 +53,7 @@ public final class GroupedJoin
             }
             remaining.removeAll(join.getRightOutputSymbols());
             joins.add(join);
-            source = lookup.resolve(join.getLeft());
+            source = join.getLeft();
         }
         List<JoinNode> result = joins.build();
         List<Symbol> probeSymbols = source.getOutputSymbols();
@@ -67,16 +62,5 @@ public final class GroupedJoin
             return ImmutableList.of();
         }
         return result;
-    }
-
-    private static boolean isWideningPartial(AggregationNode aggregation)
-    {
-        if (aggregation.getStep() != PARTIAL || !aggregation.isInputReducingAggregation() || aggregation.getAggregations().size() != 1) {
-            return false;
-        }
-        var entry = aggregation.getAggregations().entrySet().iterator().next();
-        var arguments = entry.getValue().getArguments();
-        return entry.getKey().type() == VARBINARY && arguments.size() == 1 &&
-                arguments.getFirst() instanceof Reference input && input.type() instanceof DecimalType decimal && decimal.isShort();
     }
 }

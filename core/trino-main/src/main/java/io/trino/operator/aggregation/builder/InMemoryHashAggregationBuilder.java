@@ -19,7 +19,9 @@ import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.array.IntBigArray;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.AggregationMetrics;
+import io.trino.operator.FlatGroupByHash;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHash;
 import io.trino.operator.MeasuredGroupByHashWork;
@@ -136,6 +138,17 @@ public class InMemoryHashAggregationBuilder
 
     @Override
     public void close() {}
+
+    public void enableTupleDictionaryCache(LocalMemoryContext memoryContext)
+    {
+        if (groupByHash instanceof FlatGroupByHash flatHash && maxPartialMemory.isPresent()) {
+            long limit = maxPartialMemory.getAsLong();
+            flatHash.enableTupleDictionaryCache(bytes -> {
+                long required = getSizeInMemory() + bytes;
+                return bytes <= limit / 8 && required <= limit && memoryContext.trySetBytes(required);
+            });
+        }
+    }
 
     @Override
     public Work<?> processPage(Page page)

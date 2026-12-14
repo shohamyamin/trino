@@ -88,13 +88,14 @@ public class TestGroupByHash
     public void testTupleDictionaryReplacementAndIndependentRemapping()
     {
         TypeOperators operators = new TypeOperators();
-        GroupByHash hash = new FlatGroupByHash(
+        FlatGroupByHash hash = new FlatGroupByHash(
                 ImmutableList.of(VARCHAR, VARCHAR, VARCHAR),
                 false,
                 8,
                 true,
                 new FlatHashStrategyCompiler(operators, new NullSafeHashCompiler(operators)),
                 NOOP);
+        hash.enableTupleDictionaryCache(_ -> true);
         DictionaryId source = randomDictionaryId();
         int[] ids = {0, 1, 0, 1};
         Block names = createProjectedDictionaryBlock(4, createStringsBlock("a", "b"), ids, source);
@@ -124,13 +125,14 @@ public class TestGroupByHash
     {
         AtomicInteger attempts = new AtomicInteger();
         TypeOperators operators = new TypeOperators();
-        GroupByHash hash = new FlatGroupByHash(
+        FlatGroupByHash hash = new FlatGroupByHash(
                 ImmutableList.of(VARCHAR, VARCHAR),
                 false,
                 1,
                 true,
                 new FlatHashStrategyCompiler(operators, new NullSafeHashCompiler(operators)),
                 () -> attempts.getAndIncrement() > 0);
+        hash.enableTupleDictionaryCache(_ -> true);
         Block values = createStringSequenceBlock(0, 20);
         DictionaryId source = randomDictionaryId();
         int[] ids = IntStream.range(0, 20).toArray();
@@ -146,6 +148,44 @@ public class TestGroupByHash
         long retained = hash.getEstimatedSize();
         hash.startReleasingOutput();
         assertThat(hash.getEstimatedSize()).isLessThan(retained);
+    }
+
+    @Test
+    public void testTupleDictionaryAdmission()
+    {
+        TypeOperators operators = new TypeOperators();
+        FlatGroupByHash hash = new FlatGroupByHash(
+                ImmutableList.of(VARCHAR, VARCHAR, VARCHAR),
+                true,
+                10,
+                true,
+                new FlatHashStrategyCompiler(operators, new NullSafeHashCompiler(operators)),
+                NOOP);
+        Block labels = createStringSequenceBlock(0, 500);
+        DictionaryId source = randomDictionaryId();
+        int[] ids = {0, 1, 1, 0};
+        Page page = new Page(
+                createProjectedDictionaryBlock(4, labels, ids, source),
+                createProjectedDictionaryBlock(4, labels, ids, source),
+                DictionaryBlock.create(4, labels, new int[] {0, 1, 0, 1}));
+        assertThat(getGroupIds(hash, page)).containsExactly(0, 1, 2, 3);
+        long ordinaryBytes = hash.getEstimatedSize();
+        // Repeated aligned dictionaries outside an eligible plan must not trigger the optimization.
+        assertThat(getGroupIds(hash, page)).containsExactly(0, 1, 2, 3);
+        assertThat(hash.getEstimatedSize()).isEqualTo(ordinaryBytes);
+
+        AtomicInteger requests = new AtomicInteger();
+        hash.enableTupleDictionaryCache(bytes -> {
+            assertThat(hash.getEstimatedSize()).isEqualTo(ordinaryBytes);
+            requests.incrementAndGet();
+            return bytes < 64 * 1024;
+        });
+        assertThat(getGroupIds(hash, page)).containsExactly(0, 1, 2, 3);
+        assertThat(requests.get()).isEqualTo(1);
+        assertThat(hash.getEstimatedSize()).isEqualTo(ordinaryBytes);
+        hash.enableTupleDictionaryCache(_ -> true);
+        assertThat(getGroupIds(hash, page)).containsExactly(0, 1, 2, 3);
+        assertThat(hash.getEstimatedSize()).isGreaterThanOrEqualTo(ordinaryBytes + 500 * 500 * Integer.BYTES);
     }
 
     @Test

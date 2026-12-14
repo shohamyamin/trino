@@ -27,12 +27,14 @@ import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.LongPredicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.operator.FlatHash.sumExact;
 import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
@@ -55,6 +57,8 @@ public class FlatGroupByHash
     private DictionaryLookBack dictionaryLookBack;
     @Nullable
     private TupleDictionaryCache tupleDictionaryCache;
+    @Nullable
+    private LongPredicate tryReserveCache;
 
     private long currentPageSizeInBytes;
 
@@ -114,6 +118,11 @@ public class FlatGroupByHash
         return flatHash.hashPosition(groupId);
     }
 
+    public void enableTupleDictionaryCache(LongPredicate tryReserveCache)
+    {
+        this.tryReserveCache = tryReserveCache;
+    }
+
     @Override
     public long getEstimatedSize()
     {
@@ -138,6 +147,7 @@ public class FlatGroupByHash
         currentHashes = null;
         dictionaryLookBack = null;
         tupleDictionaryCache = null;
+        tryReserveCache = null;
         Arrays.fill(currentBlocks, null);
         currentPageSizeInBytes = 0;
         flatHash.startReleasingOutput();
@@ -234,7 +244,7 @@ public class FlatGroupByHash
         checkArgument(page.getChannelCount() == blocks.length);
         // Only allocate a cross-page cache when dictionaries actually recur. currentBlocks
         // already retains (and charges for) the dictionaries; the cache itself pins no page.
-        boolean reusable = cacheTupleIds && blocks.length > 1 && blocks.length <= 16 && blocks[0] != null;
+        boolean reusable = tryReserveCache != null && cacheTupleIds && blocks.length > 1 && blocks.length <= 16 && blocks[0] != null;
         for (int i = 0; i < blocks.length; i++) {
             Block block = page.getBlock(i);
             if (reusable && (!(block instanceof DictionaryBlock || block instanceof RunLengthEncodedBlock) ||
@@ -247,7 +257,8 @@ public class FlatGroupByHash
             tupleDictionaryCache = null;
         }
         else if (tupleDictionaryCache == null || !tupleDictionaryCache.matches(blocks)) {
-            tupleDictionaryCache = TupleDictionaryCache.create(blocks);
+            tupleDictionaryCache = null;
+            tupleDictionaryCache = TupleDictionaryCache.create(blocks, tryReserveCache);
         }
         return blocks;
     }
@@ -255,7 +266,7 @@ public class FlatGroupByHash
     private static final class TupleDictionaryCache
     {
         private static final int INSTANCE_SIZE = instanceSize(TupleDictionaryCache.class);
-        private static final int MAX_COMBINATIONS = 512 * 1024;
+        private static final int MAX_COMBINATIONS = 256 * 1024;
 
         private final int[] representatives;
         private final int[] channels;
@@ -269,7 +280,7 @@ public class FlatGroupByHash
         }
 
         @Nullable
-        public static TupleDictionaryCache create(Block[] blocks)
+        public static TupleDictionaryCache create(Block[] blocks, LongPredicate tryReserve)
         {
             int[] representatives = new int[blocks.length];
             int[] channels = new int[blocks.length];
@@ -299,7 +310,11 @@ public class FlatGroupByHash
                     }
                 }
             }
-            return sharedIds ? new TupleDictionaryCache(representatives, Arrays.copyOf(channels, count), (int) combinations) : null;
+            long bytes = INSTANCE_SIZE + sizeOf(representatives) + sizeOfIntArray(count) + sizeOfIntArray((int) combinations);
+            if (!sharedIds || !tryReserve.test(bytes)) {
+                return null;
+            }
+            return new TupleDictionaryCache(representatives, Arrays.copyOf(channels, count), (int) combinations);
         }
 
         public boolean matches(Block[] blocks)

@@ -25,7 +25,6 @@ import io.trino.matching.Pattern;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Lambda;
-import io.trino.sql.planner.GroupedJoin;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.sql.planner.iterative.Rule;
@@ -49,11 +48,7 @@ import java.util.stream.Collectors;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Sets.intersection;
-import static io.trino.SystemSessionProperties.getAdaptivePartialAggregationUniqueRowsRatioThreshold;
-import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isPushPartialAggregationThroughJoin;
-import static io.trino.SystemSessionProperties.isSpillEnabled;
-import static io.trino.cost.AggregationStatsRule.getRowsCount;
 import static io.trino.sql.planner.iterative.rule.PushProjectionThroughJoin.pushProjectionThroughJoin;
 import static io.trino.sql.planner.iterative.rule.Util.restrictOutputs;
 import static io.trino.sql.planner.plan.AggregationNode.Step.INTERMEDIATE;
@@ -162,9 +157,6 @@ public class PushPartialAggregationThroughJoin
         }
 
         if (allAggregationsOn(aggregationNode.getAggregations(), joinNode.getLeft().getOutputSymbols())) {
-            if (preferRawProbe(aggregationNode, context)) {
-                return Result.empty();
-            }
             return pushPartialToLeftChild(aggregationNode, joinNode, context).map(Result::ofPlanNode).orElse(Result.empty());
         }
         if (allAggregationsOn(aggregationNode.getAggregations(), joinNode.getRight().getOutputSymbols())) {
@@ -172,31 +164,6 @@ public class PushPartialAggregationThroughJoin
         }
 
         return Result.empty();
-    }
-
-    private static boolean preferRawProbe(AggregationNode aggregation, Context context)
-    {
-        if (isSpillEnabled(context.getSession()) || isForceSpillingOperator(context.getSession())) {
-            return false;
-        }
-
-        // Pushing through the chain would turn a fixed-width probe value into a serialized
-        // state per row, then deserialize it again in the intermediate aggregation.
-        List<JoinNode> joins = GroupedJoin.findBuildLabelJoins(aggregation, context.getLookup());
-        if (joins.isEmpty()) {
-            return false;
-        }
-        PlanNode probe = joins.getLast().getLeft();
-        if (!allAggregationsOn(aggregation.getAggregations(), probe.getOutputSymbols())) {
-            return false;
-        }
-        Set<Symbol> probeKeys = joins.stream()
-                .flatMap(join -> join.getCriteria().stream())
-                .map(JoinNode.EquiJoinClause::getLeft)
-                .collect(toImmutableSet());
-        PlanNodeStatsEstimate stats = context.getStatsProvider().getStats(probe);
-        return stats.getOutputRowCount() > 0 &&
-                getRowsCount(stats, probeKeys) > stats.getOutputRowCount() * getAdaptivePartialAggregationUniqueRowsRatioThreshold(context.getSession());
     }
 
     private static boolean allAggregationsOn(Map<Symbol, Aggregation> aggregations, List<Symbol> symbols)

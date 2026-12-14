@@ -333,9 +333,13 @@ public class HashBuilderOperator
         LookupSourceSupplier partition = buildLookupSource();
         long retainedBytes = partition.get().getInMemorySizeInBytes() + outerPositionTrackerSizeInBytes;
         Optional<BuildDictionary> dictionary = Optional.empty();
-        if (lookupSourceFactory.dictionaryCompiler().isPresent() &&
+        if (lookupSourceFactory.dictionaryCompiler().isPresent() && BuildDictionary.supports(index.getPositionCount()) &&
                 localUserMemoryContext.trySetBytes(retainedBytes + BuildDictionary.estimatedBuildBytes(index.getPositionCount()))) {
-            dictionary = BuildDictionary.create(index, outputChannels, lookupSourceFactory.dictionaryCompiler().orElseThrow());
+            dictionary = BuildDictionary.create(
+                    index,
+                    outputChannels,
+                    lookupSourceFactory.dictionaryCompiler().orElseThrow(),
+                    () -> lookupSourceFactoryDestroyed.isDone() || operatorContext.getDriverContext().isTerminatingOrDone() || Thread.currentThread().isInterrupted());
         }
         localUserMemoryContext.setBytes(retainedBytes + dictionary.map(BuildDictionary::retainedSize).orElse(0L));
         lookupSourceNotNeeded = Optional.of(lookupSourceFactory.lendPartitionLookupSource(partitionIndex, partition, dictionary));

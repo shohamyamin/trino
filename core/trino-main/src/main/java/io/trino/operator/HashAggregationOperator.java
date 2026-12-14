@@ -74,6 +74,7 @@ public class HashAggregationOperator
         private final Optional<PartialAggregationController> partialAggregationController;
         private final long memorySyncThreshold;
 
+        private boolean tupleDictionaryCache;
         private boolean closed;
 
         @VisibleForTesting
@@ -192,6 +193,12 @@ public class HashAggregationOperator
             this.memorySyncThreshold = memorySyncThreshold;
         }
 
+        public void enableTupleDictionaryCache()
+        {
+            checkState(step == Step.INTERMEDIATE && !spillEnabled);
+            tupleDictionaryCache = true;
+        }
+
         @Override
         public Operator createOperator(DriverContext driverContext)
         {
@@ -215,7 +222,8 @@ public class HashAggregationOperator
                     spillerFactory,
                     hashStrategyCompiler,
                     partialAggregationController,
-                    memorySyncThreshold);
+                    memorySyncThreshold,
+                    tupleDictionaryCache);
         }
 
         @Override
@@ -227,7 +235,7 @@ public class HashAggregationOperator
         @Override
         public OperatorFactory duplicate()
         {
-            return new HashAggregationOperatorFactory(
+            HashAggregationOperatorFactory duplicate = new HashAggregationOperatorFactory(
                     operatorId,
                     planNodeId,
                     groupByTypes,
@@ -246,10 +254,13 @@ public class HashAggregationOperator
                     hashStrategyCompiler,
                     partialAggregationController.map(PartialAggregationController::duplicate),
                     memorySyncThreshold);
+            duplicate.tupleDictionaryCache = tupleDictionaryCache;
+            return duplicate;
         }
     }
 
     private final OperatorContext operatorContext;
+    private final boolean tupleDictionaryCache;
     private final Optional<PartialAggregationController> partialAggregationController;
     private final List<Type> groupByTypes;
     private final List<Integer> groupByChannels;
@@ -298,8 +309,10 @@ public class HashAggregationOperator
             SpillerFactory spillerFactory,
             FlatHashStrategyCompiler flatHashStrategyCompiler,
             Optional<PartialAggregationController> partialAggregationController,
-            long memorySyncThreshold)
+            long memorySyncThreshold,
+            boolean tupleDictionaryCache)
     {
+        this.tupleDictionaryCache = tupleDictionaryCache;
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.partialAggregationController = requireNonNull(partialAggregationController, "partialAggregationControl is null");
         requireNonNull(step, "step is null");
@@ -402,7 +415,7 @@ public class HashAggregationOperator
             }
             else if (step.isOutputPartial() || !spillEnabled || !isSpillable()) {
                 // TODO: We ignore spillEnabled here if any aggregate has ORDER BY clause or DISTINCT because they are not yet implemented for spilling.
-                aggregationBuilder = new InMemoryHashAggregationBuilder(
+                InMemoryHashAggregationBuilder builder = new InMemoryHashAggregationBuilder(
                         aggregatorFactories,
                         step,
                         expectedGroups,
@@ -421,6 +434,10 @@ public class HashAggregationOperator
                             return operatorContext.isWaitingForMemory().isDone();
                         },
                         aggregationMetrics);
+                if (tupleDictionaryCache) {
+                    builder.enableTupleDictionaryCache(memoryContext);
+                }
+                aggregationBuilder = builder;
             }
             else {
                 aggregationBuilder = new SpillableHashAggregationBuilder(

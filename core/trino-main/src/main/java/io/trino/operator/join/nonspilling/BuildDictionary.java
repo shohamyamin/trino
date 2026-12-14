@@ -28,6 +28,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
@@ -39,7 +40,8 @@ final class BuildDictionary
     private static final int INSTANCE_SIZE = instanceSize(BuildDictionary.class);
     private static final int MAX_TUPLES = 4096;
     private static final int MAX_DICTIONARY_BYTES = 256 * 1024;
-    private static final int MAX_BUILD_ROWS = 1 << 20;
+    private static final int MAX_BUILD_ROWS = 256 * 1024;
+    private static final int MAX_INPUT_BYTES = 8 * 1024 * 1024;
 
     private final Page values;
     private final int[] ids;
@@ -58,9 +60,14 @@ final class BuildDictionary
         return (long) positions * Integer.BYTES + 4 * 1024 * 1024;
     }
 
-    public static Optional<BuildDictionary> create(PagesIndex index, List<Integer> channels, FlatHashStrategyCompiler compiler)
+    public static boolean supports(int positions)
     {
-        if (index.getPositionCount() == 0 || index.getPositionCount() > MAX_BUILD_ROWS || channels.isEmpty() || channels.size() > 8) {
+        return positions > 0 && positions <= MAX_BUILD_ROWS;
+    }
+
+    public static Optional<BuildDictionary> create(PagesIndex index, List<Integer> channels, FlatHashStrategyCompiler compiler, BooleanSupplier cancelled)
+    {
+        if (cancelled.getAsBoolean() || !supports(index.getPositionCount()) || channels.isEmpty() || channels.size() > 8) {
             return Optional.empty();
         }
         List<Type> types = channels.stream().map(index.getTypes()::get).toList();
@@ -79,17 +86,26 @@ final class BuildDictionary
 
         // A non-spilling hash build never sorts its index: page order is join-position order.
         int nextPosition = 0;
+        long remainingBytes = MAX_INPUT_BYTES;
         Iterator<Page> pages = index.getPages();
         while (pages.hasNext()) {
             Page page = pages.next();
             Block[] blocks = channels.stream().map(page::getBlock).toArray(Block[]::new);
             for (int position = 0; position < page.getPositionCount(); position++) {
+                if ((position & 63) == 0 && cancelled.getAsBoolean()) {
+                    return Optional.empty();
+                }
                 long rowBytes = 0;
                 for (Block block : blocks) {
                     rowBytes += block.getEstimatedDataSizeForStats(position);
                     if (rowBytes > 16 * 1024) {
                         return Optional.empty();
                     }
+                }
+                // Repeated and dictionary-encoded labels still cost a hash per logical row.
+                remainingBytes -= rowBytes;
+                if (remainingBytes < 0) {
+                    return Optional.empty();
                 }
                 int id = tuples.putIfAbsent(blocks, position);
                 if (id == values.getPositionCount()) {
