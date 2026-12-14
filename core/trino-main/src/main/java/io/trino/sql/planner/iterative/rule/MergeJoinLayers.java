@@ -54,6 +54,8 @@ import static io.trino.sql.planner.plan.Patterns.union;
 public class MergeJoinLayers
         implements Rule<UnionNode>
 {
+    static final int MAX_MIXED_BRANCHES = 4;
+
     private static final Pattern<UnionNode> PATTERN = union()
             .matching(node -> node.getSources().size() >= 4 && node.getOutputSymbols().size() == 2);
 
@@ -70,7 +72,7 @@ public class MergeJoinLayers
         List<Source> sources = new ArrayList<>();
         List<Branch> chains = new ArrayList<>();
         boolean mixed = false;
-        long maxBuildSize = getJoinMaxBroadcastTableSize(context.getSession()).toBytes();
+        BuildBudget budget = new BuildBudget(getJoinMaxBroadcastTableSize(context.getSession()).toBytes());
         for (int index = 0; index < node.getSources().size(); index++) {
             Source source = new Source(node.getSources().get(index), node.sourceOutputLayout(index));
             if (index > 0 && index < node.getSources().size() - 1) {
@@ -78,7 +80,7 @@ public class MergeJoinLayers
                 if (branch.isPresent() && branch.get().depth() == index && branch.get().canMergeRoot()) {
                     boolean nextMixed = branch.get().partitionedLayers() > 0;
                     if (mixed != nextMixed) {
-                        sources.addAll(merge(chains, false, mixed, maxBuildSize, context));
+                        sources.addAll(merge(chains, false, mixed, budget, context));
                         chains.clear();
                         mixed = nextMixed;
                     }
@@ -86,7 +88,7 @@ public class MergeJoinLayers
                     continue;
                 }
             }
-            sources.addAll(merge(chains, false, mixed, maxBuildSize, context));
+            sources.addAll(merge(chains, false, mixed, budget, context));
             chains.clear();
             sources.add(source);
         }
@@ -96,18 +98,23 @@ public class MergeJoinLayers
         return Result.ofPlanNode(unionSources(sources, node.getOutputSymbols(), context));
     }
 
+    static Optional<CatalogHandle> scanCatalog(PlanNode node, Context context)
+    {
+        // Keep leaf expressions and predicates on their own scans, including row filters and masks.
+        while (node instanceof ProjectNode || node instanceof FilterNode) {
+            node = context.getLookup().resolve(node.getSources().getFirst());
+        }
+        if (node instanceof TableScanNode scan && !scan.isUpdateTarget() && scan.getUseConnectorNodePartitioning().equals(Optional.of(false))) {
+            return Optional.of(scan.getTable().catalogHandle());
+        }
+        return Optional.empty();
+    }
+
     private static Optional<Branch> match(Source source, int index, Context context)
     {
         PlanNode node = context.getLookup().resolve(source.node());
         if (!(node instanceof JoinNode join)) {
-            // Keep leaf expressions and predicates on their own scans, including row filters and masks.
-            while (node instanceof ProjectNode || node instanceof FilterNode) {
-                node = context.getLookup().resolve(node.getSources().getFirst());
-            }
-            if (node instanceof TableScanNode scan && !scan.isUpdateTarget() && scan.getUseConnectorNodePartitioning().equals(Optional.of(false))) {
-                return Optional.of(new Branch(source, index, scan.getTable().catalogHandle(), 0, 0, Optional.empty()));
-            }
-            return Optional.empty();
+            return scanCatalog(node, context).map(catalog -> new Branch(source, index, catalog, 0, 0, Optional.empty()));
         }
         if (join.getType() != INNER || join.getCriteria().size() != 1 || join.getFilter().isPresent() ||
                 !join.getDynamicFilters().isEmpty() || join.getDistributionType().isEmpty()) {
@@ -141,25 +148,32 @@ public class MergeJoinLayers
         return Optional.of(new Branch(source, index, probe.get().catalog(), depth, partitionedLayers, Optional.of(layer)));
     }
 
-    private static List<Source> merge(List<Branch> branches, boolean tagged, boolean mixed, long maxBuildSize, Context context)
+    private static List<Source> merge(List<Branch> branches, boolean tagged, boolean mixed, BuildBudget budget, Context context)
     {
         ImmutableList.Builder<Source> sources = ImmutableList.builder();
         for (int start = 0; start < branches.size(); ) {
             Branch first = branches.get(start);
             int end = start;
             double buildSize = 0;
-            while (end < branches.size() && first.compatibleWith(branches.get(end), mixed)) {
-                buildSize += branches.get(end).layer().orElseThrow().taggedBuildSize(context);
-                if (!(buildSize <= maxBuildSize)) {
+            while (end < branches.size() && (!mixed || end - start < MAX_MIXED_BRANCHES) && first.compatibleWith(branches.get(end), mixed)) {
+                double candidateSize = buildSize + branches.get(end).layer().orElseThrow().taggedBuildSize(context);
+                if (!(candidateSize <= budget.remaining)) {
                     // This also excludes unknown estimates.
                     break;
                 }
+                buildSize = candidateSize;
                 end++;
             }
             if (end - start < 2) {
                 sources.add(tagged ? first.tagged(context) : first.source());
                 start++;
                 continue;
+            }
+            // Each mixed root owns one budget. All its descendants, including
+            // replicated layers and sibling groups, draw from the same balance.
+            BuildBudget groupBudget = mixed && !tagged ? new BuildBudget(budget.remaining) : budget;
+            if (mixed) {
+                groupBudget.remaining -= buildSize;
             }
             List<Layer> layers = branches.subList(start, end).stream()
                     .map(branch -> branch.layer().orElseThrow())
@@ -168,9 +182,9 @@ public class MergeJoinLayers
             List<Branch> builds = layers.stream().map(Layer::build).collect(toImmutableList());
             List<Source> probeInputs = mixed
                     ? probes.stream().map(branch -> branch.tagged(context)).collect(toImmutableList())
-                    : merge(probes, true, false, maxBuildSize, context);
+                    : merge(probes, true, false, budget, context);
             Source probe = combine(probeInputs, context);
-            Source build = combine(merge(builds, true, mixed, maxBuildSize, context), context);
+            Source build = combine(merge(builds, true, mixed, groupBudget, context), context);
             Symbol probeValue = probe.layout().getFirst();
             Symbol buildValue = build.layout().getFirst();
             Symbol tag = probe.layout().getLast();
@@ -224,6 +238,16 @@ public class MergeJoinLayers
     }
 
     private record Source(PlanNode node, List<Symbol> layout) {}
+
+    private static final class BuildBudget
+    {
+        private double remaining;
+
+        private BuildBudget(double remaining)
+        {
+            this.remaining = remaining;
+        }
+    }
 
     private record Layer(Branch probe, Branch build, boolean probeFirst, DistributionType distribution)
     {

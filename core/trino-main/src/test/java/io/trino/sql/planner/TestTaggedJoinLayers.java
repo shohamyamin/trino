@@ -24,6 +24,7 @@ import io.trino.spi.statistics.ColumnStatistics;
 import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.sql.planner.assertions.BasePlanTest;
+import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.TableScanNode;
@@ -35,8 +36,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.util.List;
+import java.util.Optional;
 
 import static io.trino.SystemSessionProperties.COST_ESTIMATION_WORKER_COUNT;
+import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.ENABLE_STATS_CALCULATOR;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_MAX_BROADCAST_TABLE_SIZE;
@@ -47,7 +50,10 @@ import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createP
 import static io.trino.execution.warnings.WarningCollector.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.LogicalPlanner.Stage.OPTIMIZED_AND_VALIDATED;
+import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
+import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -109,10 +115,14 @@ public class TestTaggedJoinLayers
         // The region build is replicated, then the 25-row results are partitioned.
         // Each layer peels off the branch whose residual starts with the replicated join.
         PlanNode plan = plan(session, query);
-        assertThat(taggedJoins(plan)).hasSize(17)
+        assertThat(taggedJoins(plan)).hasSize(53)
                 .allSatisfy(join -> {
                     assertThat(join.getDistributionType()).contains(PARTITIONED);
                     assertThat(searchFrom(join.getLeft()).whereIsInstanceOfAny(JoinNode.class).count()).isZero();
+                    assertThat(searchFrom(join.getLeft()).whereIsInstanceOfAny(TableScanNode.class).count()).isBetween(2, 4);
+                    ExchangeNode exchange = (ExchangeNode) searchFrom(join.getLeft()).where(node -> node instanceof ExchangeNode remote && remote.getScope() == REMOTE).findOnlyElement();
+                    assertThat(exchange.getType()).isEqualTo(REPARTITION);
+                    assertThat(exchange.getSources()).hasSize(1);
                 });
         assertThat(searchFrom(plan).whereIsInstanceOfAny(TableScanNode.class).findAll())
                 .hasSize(253)
@@ -127,6 +137,30 @@ public class TestTaggedJoinLayers
         assertThat(taggedJoins(plan(Session.builder(shallow).setSystemProperty(JOIN_MAX_BROADCAST_TABLE_SIZE, "1149B").build(), query))).isEmpty();
         assertThat(taggedJoins(plan(Session.builder(shallow).setSystemProperty(ENABLE_STATS_CALCULATOR, "false").build(), query))).isEmpty();
         assertThat(taggedJoins(plan(Session.builder(shallow).setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED").build(), query))).isEmpty();
+        Session threeBranches = Session.builder(session).setSystemProperty(MAX_RECURSION_DEPTH, "5").build();
+        // Three original builds at the root, then two at the next layer.
+        assertThat(taggedJoins(plan(Session.builder(threeBranches).setSystemProperty(JOIN_MAX_BROADCAST_TABLE_SIZE, "2875B").build(), query))).hasSize(2);
+        assertThat(taggedJoins(plan(Session.builder(threeBranches).setSystemProperty(JOIN_MAX_BROADCAST_TABLE_SIZE, "2874B").build(), query))).hasSize(1);
+
+        Session fourBranches = Session.builder(session).setSystemProperty(MAX_RECURSION_DEPTH, "6").build();
+        List<PlanFragment> fragments = subplan(query, OPTIMIZED_AND_VALIDATED, false, fourBranches).getAllFragments();
+        // Each layer has one multi-scan fragment, not a separate stage per tagged input.
+        assertThat(fragments.stream()
+                .filter(fragment -> fragment.getOutputPartitioningScheme().getPartitioning().getHandle().equals(FIXED_HASH_DISTRIBUTION))
+                .map(fragment -> fragment.getPartitionedSources().size())
+                .filter(count -> count > 1))
+                .containsExactlyInAnyOrder(4, 3, 2);
+        assertThat(fragments.size()).isEqualTo(46);
+
+        // The four-branch root spends its entire budget. A fifth input is left
+        // alone until a sixth arrives; that pair gets a fresh two-layer budget.
+        Session fiveBranches = Session.builder(session)
+                .setSystemProperty(MAX_RECURSION_DEPTH, "7")
+                .setSystemProperty(JOIN_MAX_BROADCAST_TABLE_SIZE, "2300B")
+                .build();
+        assertThat(taggedJoins(plan(fiveBranches, query))).hasSize(1);
+        Session sixBranches = Session.builder(fiveBranches).setSystemProperty(MAX_RECURSION_DEPTH, "8").build();
+        assertThat(taggedJoins(plan(sixBranches, query))).hasSize(3);
     }
 
     @Test
@@ -142,6 +176,12 @@ public class TestTaggedJoinLayers
         assertThat(taggedJoins(plan(Session.builder(session).setSystemProperty(JOIN_MAX_BROADCAST_TABLE_SIZE, "1kB").build(), TREE))).isEmpty();
         assertThat(taggedJoins(plan(Session.builder(session).setSystemProperty(ENABLE_STATS_CALCULATOR, "false").build(), TREE))).isEmpty();
         assertThat(taggedJoins(plan(Session.builder(session).setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED").build(), TREE))).isEmpty();
+        // Pure replicated chains still use an independent per-layer budget without a fan-in cap.
+        Session replicated = Session.builder(session)
+                .setSystemProperty(MAX_RECURSION_DEPTH, "6")
+                .setSystemProperty(JOIN_MAX_BROADCAST_TABLE_SIZE, "3450B")
+                .build();
+        assertThat(taggedJoins(plan(replicated, TREE))).hasSize(5);
     }
 
     private PlanNode plan(Session session, @Language("SQL") String query)
@@ -215,10 +255,39 @@ public class TestTaggedJoinLayers
                     .containsExactlyInAnyOrder(PARTITIONED, REPLICATED);
             Session unmerged = Session.builder(session).setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED").build();
             assertThat(result.result().getMaterializedRows()).containsExactlyInAnyOrderElementsOf(runner.execute(unmerged, query).getMaterializedRows());
+            Session noDynamicFilters = Session.builder(session).setSystemProperty(ENABLE_DYNAMIC_FILTERING, "false").build();
+            assertThat(result.result().getMaterializedRows()).containsExactlyInAnyOrderElementsOf(runner.execute(noDynamicFilters, query).getMaterializedRows());
 
             // A join probe even deep in one residual must exclude the entire branch.
             var joinProbe = runner.executeWithPlan(session, query.replace("small e JOIN a", "a JOIN small e"));
             assertThat(taggedJoins(joinProbe.queryPlan().orElseThrow().getRoot())).isEmpty();
+
+            @Language("SQL") String replicatedRoots =
+                    """
+                    WITH
+                    base AS (SELECT nullif(parent, 0) AS root, id FROM small),
+                    a AS (SELECT base.root, e.id FROM small e JOIN base ON e.parent = base.id),
+                    b AS (SELECT a.root, e.id FROM small e JOIN a ON e.parent = a.id),
+                    c AS (SELECT b.root, e.id FROM small e JOIN b ON e.parent = b.id),
+                    d AS (SELECT c.root, e.id FROM small e JOIN c ON e.parent = c.id),
+                    e AS (SELECT d.root, e.id FROM small e JOIN d ON e.parent = d.id),
+                    f AS (SELECT e.root, s.id FROM small s JOIN e ON s.parent = e.id)
+                    SELECT root, id FROM base
+                    UNION ALL SELECT root, id FROM a
+                    UNION ALL SELECT a.root, t.id FROM edges t JOIN a ON t.parent = a.id
+                    UNION ALL SELECT b.root, t.id FROM edges t JOIN b ON t.parent = b.id
+                    UNION ALL SELECT c.root, t.id FROM edges t JOIN c ON t.parent = c.id
+                    UNION ALL SELECT d.root, t.id FROM edges t JOIN d ON t.parent = d.id
+                    UNION ALL SELECT e.root, t.id FROM edges t JOIN e ON t.parent = e.id
+                    UNION ALL SELECT f.root, t.id FROM edges t JOIN f ON t.parent = f.id
+                    UNION ALL SELECT root, id FROM base
+                    """;
+            var bounded = runner.executeWithPlan(session, replicatedRoots);
+            assertThat(taggedJoins(bounded.queryPlan().orElseThrow().getRoot()).stream()
+                    .filter(join -> join.getDistributionType().equals(Optional.of(REPLICATED)))
+                    .map(join -> searchFrom(join.getLeft()).whereIsInstanceOfAny(TableScanNode.class).count()))
+                    .containsExactlyInAnyOrder(4, 2);
+            assertThat(bounded.result().getMaterializedRows()).containsExactlyInAnyOrderElementsOf(runner.execute(unmerged, replicatedRoots).getMaterializedRows());
         }
     }
 

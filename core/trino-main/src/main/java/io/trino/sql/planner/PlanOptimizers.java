@@ -78,6 +78,7 @@ import io.trino.sql.planner.iterative.rule.MergeLimitWithTopN;
 import io.trino.sql.planner.iterative.rule.MergeLimits;
 import io.trino.sql.planner.iterative.rule.MergePatternRecognitionNodes;
 import io.trino.sql.planner.iterative.rule.MergeProjectWithValues;
+import io.trino.sql.planner.iterative.rule.MergeTaggedProbeExchanges;
 import io.trino.sql.planner.iterative.rule.MergeUnion;
 import io.trino.sql.planner.iterative.rule.MultipleDistinctAggregationToMarkDistinct;
 import io.trino.sql.planner.iterative.rule.MultipleDistinctAggregationsToSubqueries;
@@ -943,6 +944,8 @@ public class PlanOptimizers
                                 // Run these after table scan is removed by AddExchanges
                                 .addAll(RemoveEmptyMergeWriterRuleSet.rules())
                                 .add(new RemoveEmptyTableExecute())
+                                // Compare finalized exchange schemes before dynamic filter pushdown.
+                                .add(new MergeTaggedProbeExchanges())
                                 .build()));
 
         // Run predicate push down one more time in case we can leverage new information from layouts' effective predicate
