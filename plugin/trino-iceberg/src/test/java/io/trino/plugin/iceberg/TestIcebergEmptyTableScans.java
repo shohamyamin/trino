@@ -21,25 +21,31 @@ import io.trino.metadata.TableHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.expression.Constant;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.security.ViewExpression;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.ALLOW_PUSHDOWN_INTO_CONNECTORS;
+import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
 import static io.trino.testing.TestingAccessControlManager.TestingPrivilegeType.SELECT_COLUMN;
 import static io.trino.testing.TestingAccessControlManager.privilege;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -123,6 +129,41 @@ public class TestIcebergEmptyTableScans
 
             runner.getAccessControl().deny(privilege("second_table", SELECT_COLUMN));
             assertThatThrownBy(() -> runner.execute(query)).hasMessageContaining("Cannot select from columns").hasMessageContaining("second_table");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testEmptyScanExpressions(boolean pushdownEnabled, @TempDir Path directory)
+    {
+        Session session = Session.builder(SESSION)
+                .setSystemProperty(ALLOW_PUSHDOWN_INTO_CONNECTORS, Boolean.toString(pushdownEnabled))
+                .build();
+        try (StandaloneQueryRunner runner = new StandaloneQueryRunner(session)) {
+            runner.installPlugin(new TestingIcebergPlugin(directory));
+            runner.createCatalog("iceberg", "iceberg");
+            runner.execute("CREATE SCHEMA test");
+            runner.execute("CREATE TABLE first_table (id) AS VALUES 1, 2, 3");
+            runner.execute("CREATE TABLE second_table (id integer)");
+
+            assertTrinoExceptionThrownBy(() -> runner.execute("SELECT 1 / count(*) FROM second_table"))
+                    .hasErrorCode(DIVISION_BY_ZERO);
+            assertThat(runner.execute("SELECT 1 / (id - id) FROM second_table").getMaterializedRows()).isEmpty();
+            assertThat(runner.execute("SELECT sum(id) FROM second_table").getOnlyValue()).isNull();
+
+            for (String table : List.of("first_table", "second_table")) {
+                QualifiedObjectName name = new QualifiedObjectName("iceberg", "test", table);
+                runner.getAccessControl().rowFilter(name, session.getUser(), ViewExpression.builder().expression("id < 3").build());
+                runner.getAccessControl().columnMask(name, "id", session.getUser(), ViewExpression.builder().expression("NULLIF(id, 2)").build());
+            }
+            var mixed = runner.execute(
+                    """
+                    SELECT count(*), sum(rows_seen), sum(non_null_ids), sum(total) FROM (
+                        SELECT count(*) rows_seen, count(id) non_null_ids, sum(id) total FROM first_table
+                        UNION ALL
+                        SELECT count(*) rows_seen, count(id) non_null_ids, sum(id) total FROM second_table)
+                    """);
+            assertThat(getOnlyElement(mixed.getMaterializedRows()).getFields()).containsExactly(2L, 2L, 1L, 1L);
         }
     }
 
