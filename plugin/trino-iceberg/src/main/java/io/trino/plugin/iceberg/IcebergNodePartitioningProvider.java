@@ -52,6 +52,10 @@ public class IcebergNodePartitioningProvider
         IcebergPartitioningHandle handle = (IcebergPartitioningHandle) partitioningHandle;
 
         List<IcebergPartitionFunction> partitionFunctions = handle.partitionFunctions();
+        if (!handle.update() && partitionFunctions.isEmpty()) {
+            // Allow independent stages to choose different workers.
+            return Optional.of(createBucketNodeMap(1));
+        }
         // when there is a single bucket partition function, inform the engine there is a limit on the number of buckets
         // TODO: when there are multiple bucket partition functions, we could compute the product of bucket counts, but this causes the engine to create too many writers
         if (partitionFunctions.size() == 1 && partitionFunctions.getFirst().transform() == BUCKET) {

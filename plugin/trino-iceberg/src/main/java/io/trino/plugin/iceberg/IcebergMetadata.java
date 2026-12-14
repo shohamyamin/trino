@@ -507,6 +507,7 @@ public class IcebergMetadata
     private static final int CLEANING_UP_PROCEDURES_MAX_SUPPORTED_TABLE_VERSION = 3;
     private static final String RETENTION_THRESHOLD = "retention_threshold";
     private static final String UNKNOWN_SNAPSHOT_TOKEN = "UNKNOWN";
+    private static final IcebergPartitioningHandle SINGLE_BUCKET = new IcebergPartitioningHandle(false, ImmutableList.of(), ImmutableList.of());
     public static final Set<String> UPDATABLE_TABLE_PROPERTIES = ImmutableSet.<String>builder()
             .add(EXTRA_PROPERTIES_PROPERTY)
             .add(FILE_FORMAT_PROPERTY)
@@ -852,7 +853,7 @@ public class IcebergMetadata
         }
         PartitionSpec partitionSpec = icebergTable.spec();
         if (partitionSpec.isUnpartitioned()) {
-            return Optional.empty();
+            return Optional.of(new IcebergTablePartitioning(false, SINGLE_BUCKET, ImmutableList.of()));
         }
 
         IcebergPartitioningHandle partitioningHandle = IcebergPartitioningHandle.create(partitionSpec, typeManager);
@@ -1116,7 +1117,7 @@ public class IcebergMetadata
     public Optional<ConnectorTableHandle> applyPartitioning(ConnectorSession session, ConnectorTableHandle tableHandle, Optional<ConnectorPartitioningHandle> partitioningHandle, List<ColumnHandle> partitioningColumns)
     {
         IcebergTableHandle icebergTableHandle = checkValidTableHandle(tableHandle);
-        if (icebergTableHandle.getSpecId().isEmpty()) {
+        if (!isBucketExecutionEnabled(session) || icebergTableHandle.getSpecId().isEmpty()) {
             return Optional.empty();
         }
 
@@ -1125,6 +1126,20 @@ public class IcebergMetadata
             return Optional.empty();
         }
         IcebergTablePartitioning tablePartitioning = connectorTablePartitioning.get();
+
+        if (partitioningColumns.isEmpty()) {
+            if (!tablePartitioning.partitioningHandle().equals(SINGLE_BUCKET) ||
+                    (partitioningHandle.isPresent() && !partitioningHandle.get().equals(SINGLE_BUCKET)) ||
+                    icebergTableHandle.getTableType() != DATA ||
+                    icebergTableHandle.getSnapshotId().isEmpty() ||
+                    icebergTableHandle.getForAnalyze().orElse(true) ||
+                    icebergTableHandle.isRecordScannedFiles() ||
+                    icebergTableHandle.getMaxScannedFileSize().isPresent() ||
+                    icebergTableHandle.getLimit().isPresent()) {
+                return Optional.empty();
+            }
+            return Optional.of(icebergTableHandle.withTablePartitioning(Optional.of(new IcebergTablePartitioning(true, SINGLE_BUCKET, ImmutableList.of()))));
+        }
 
         // Check if the table can be partitioned on the requested columns
         if (!new HashSet<>(tablePartitioning.partitioningColumns()).containsAll(partitioningColumns)) {
