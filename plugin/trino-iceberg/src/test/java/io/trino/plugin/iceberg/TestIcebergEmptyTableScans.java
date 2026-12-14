@@ -18,6 +18,9 @@ import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.metadata.TableHandle;
+import io.trino.spi.connector.Constraint;
+import io.trino.spi.expression.Constant;
+import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.StandaloneQueryRunner;
@@ -25,10 +28,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.SystemSessionProperties.ALLOW_PUSHDOWN_INTO_CONNECTORS;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
@@ -89,9 +94,17 @@ public class TestIcebergEmptyTableScans
             runner.execute("INSERT INTO first_table VALUES 1, 2, 3");
             runner.inTransaction(metadataSession, session -> {
                 TableHandle current = metadata.getTableHandle(session, name).orElseThrow();
-                assertThat(metadata.getTableProperties(session, current.withConnectorHandle(pinned)).getPredicate().isNone()).isTrue();
-                assertThat(metadata.getTableProperties(session, current.withConnectorHandle(pinned.forAnalyze())).getPredicate().isAll()).isTrue();
-                assertThat(metadata.getTableProperties(session, current.withConnectorHandle(pinned.forOptimize(true, DataSize.ofBytes(100)))).getPredicate().isAll()).isTrue();
+                TableHandle original = current.withConnectorHandle(pinned);
+                assertThat(metadata.getTableProperties(session, original).getPredicate().isAll()).isTrue();
+                TableHandle narrowed = metadata.applyFilter(session, original, Constraint.alwaysTrue()).orElseThrow().getHandle();
+                assertThat(((IcebergTableHandle) narrowed.connectorHandle()).getEnforcedPredicate().isNone()).isTrue();
+                assertThat(metadata.getTableProperties(session, narrowed).getPredicate().isNone()).isTrue();
+                assertThat(metadata.applyFilter(session, narrowed, Constraint.alwaysTrue())).isEmpty();
+                assertThat(metadata.getTableProperties(session, original).getPredicate().isAll()).isTrue();
+                assertThat(metadata.applyFilter(session, original, new Constraint(TupleDomain.all(), Constant.TRUE, Map.of("id", metadata.getColumnHandles(session, original).get("id"))))).isEmpty();
+                assertThat(metadata.applyFilter(session, current.withConnectorHandle(pinned.forAnalyze()), Constraint.alwaysTrue())).isEmpty();
+                assertThat(metadata.applyFilter(session, current.withConnectorHandle(pinned.forOptimize(true, DataSize.ofBytes(100))), Constraint.alwaysTrue())).isEmpty();
+                assertThat(metadata.applyFilter(session, current, Constraint.alwaysTrue())).isEmpty();
                 assertThat(metadata.getTableProperties(session, current).getPredicate().isAll()).isTrue();
                 return null;
             });
@@ -122,6 +135,11 @@ public class TestIcebergEmptyTableScans
             runner.execute("CREATE SCHEMA test");
             runner.execute("CREATE TABLE unpartitioned (id integer)");
             runner.execute("CREATE TABLE partitioned (id integer) WITH (partitioning = ARRAY['id'])");
+            Session disabled = Session.builder(SESSION)
+                    .setSystemProperty(ALLOW_PUSHDOWN_INTO_CONNECTORS, "false")
+                    .build();
+            var scan = runner.executeWithPlan(disabled, "SELECT id FROM unpartitioned");
+            assertThat(searchFrom(scan.queryPlan().orElseThrow().getRoot()).whereIsInstanceOfAny(TableScanNode.class).count()).isOne();
             Session required = Session.builder(SESSION)
                     .setCatalogSessionProperty("iceberg", "query_partition_filter_required", "true")
                     .build();
@@ -129,6 +147,7 @@ public class TestIcebergEmptyTableScans
             assertThatThrownBy(() -> runner.execute(required, "SELECT count(*) FROM partitioned")).hasMessageContaining(message);
             assertThatThrownBy(() -> runner.execute(required, "SELECT count(*) FROM partitioned JOIN unpartitioned USING (id)")).hasMessageContaining(message);
             assertThatThrownBy(() -> runner.execute(required, "SELECT count(*) FROM unpartitioned JOIN partitioned USING (id)")).hasMessageContaining(message);
+            assertThatThrownBy(() -> runner.execute(required, "SELECT id FROM unpartitioned UNION ALL SELECT id FROM partitioned")).hasMessageContaining(message);
 
             var join = runner.executeWithPlan(SESSION, "SELECT count(*) FROM unpartitioned JOIN partitioned USING (id)");
             assertThat(searchFrom(join.queryPlan().orElseThrow().getRoot()).whereIsInstanceOfAny(TableScanNode.class).count()).isEqualTo(2);
@@ -136,6 +155,8 @@ public class TestIcebergEmptyTableScans
             assertThat(searchFrom(insert.queryPlan().orElseThrow().getRoot()).whereIsInstanceOfAny(TableScanNode.class).count()).isOne();
             var filtered = runner.executeWithPlan(SESSION, "SELECT count(*) FROM unpartitioned WHERE id = 1");
             assertThat(searchFrom(filtered.queryPlan().orElseThrow().getRoot()).whereIsInstanceOfAny(TableScanNode.class).count()).isOne();
+            var expression = runner.executeWithPlan(SESSION, "SELECT id FROM unpartitioned WHERE id % 2 = 0");
+            assertThat(searchFrom(expression.queryPlan().orElseThrow().getRoot()).whereIsInstanceOfAny(TableScanNode.class).count()).isOne();
         }
     }
 }

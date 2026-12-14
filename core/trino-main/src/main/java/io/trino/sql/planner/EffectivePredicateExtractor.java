@@ -288,12 +288,7 @@ public class EffectivePredicateExtractor
 
             TupleDomain<ColumnHandle> predicate = node.getEnforcedConstraint();
             if (useTableProperties) {
-                TupleDomain<ColumnHandle> tablePredicate = metadata.getTableProperties(session, node.getTable()).getPredicate();
-                // Do not propagate emptiness from an unconstrained scan to another scan
-                // (e.g., across a join) before the connector can validate that scan.
-                if (!predicate.isAll() || !tablePredicate.isNone()) {
-                    predicate = tablePredicate;
-                }
+                predicate = metadata.getTableProperties(session, node.getTable()).getPredicate();
             }
 
             // TODO: replace with metadata.getTableProperties() when table layouts are fully removed

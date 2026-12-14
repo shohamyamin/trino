@@ -850,6 +850,8 @@ public class PlanOptimizers
                         .add(new ReplaceStddevWithSqrtOfVariance(metadata)) // must run after unreferenced columns are pruned and symbols are unaliased
                         .build()));
 
+        builder.add(new StatsRecordingPlanOptimizer(optimizerStats, new RemoveEmptyTableScans(metadata)));
+
         builder.add(new IterativeOptimizer(
                 "OptimizeWritesAndScanPartitioning",
                 plannerContext,
@@ -909,8 +911,6 @@ public class PlanOptimizers
                         // Must run before AddExchanges
                         .add(new DetermineTableScanNodePartitioning(metadata, nodePartitioningManager, taskCountEstimator))
                         .build()));
-
-        builder.add(new StatsRecordingPlanOptimizer(optimizerStats, new RemoveEmptyTableScans(metadata)));
 
         if (!forceSingleNode) {
             builder.add(
