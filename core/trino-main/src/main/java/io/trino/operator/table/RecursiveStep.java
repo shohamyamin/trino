@@ -1,0 +1,232 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.operator.table;
+
+import com.google.common.collect.ImmutableList;
+import io.trino.spi.Page;
+import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.function.table.ConnectorTableFunctionHandle;
+import io.trino.spi.function.table.TableFunctionDataProcessor;
+import io.trino.spi.function.table.TableFunctionProcessorProvider;
+import io.trino.spi.function.table.TableFunctionProcessorState;
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import jakarta.annotation.Nullable;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.Optional;
+
+import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
+import static io.trino.spi.function.table.TableFunctionProcessorState.Blocked.blocked;
+import static io.trino.spi.function.table.TableFunctionProcessorState.Finished.FINISHED;
+import static io.trino.spi.function.table.TableFunctionProcessorState.Processed.produced;
+import static io.trino.spi.function.table.TableFunctionProcessorState.Processed.usedInput;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static it.unimi.dsi.fastutil.Hash.DEFAULT_LOAD_FACTOR;
+import static it.unimi.dsi.fastutil.HashCommon.arraySize;
+import static java.lang.Math.min;
+import static java.util.concurrent.CompletableFuture.completedFuture;
+
+public final class RecursiveStep
+        implements TableFunctionProcessorProvider
+{
+    public record Handle(int depth)
+            implements ConnectorTableFunctionHandle {}
+
+    @Override
+    public TableFunctionDataProcessor getDataProcessor(ConnectorSession session, ConnectorTableFunctionHandle handle, MemoryContext memoryContext)
+    {
+        return new Processor(((Handle) handle).depth(), memoryContext);
+    }
+
+    private static final class Level
+    {
+        private static final long INSTANCE_SIZE = instanceSize(Level.class) + 2L * instanceSize(LongArrayList.class);
+
+        private final LongArrayList ids = new LongArrayList();
+        private final LongArrayList parents = new LongArrayList();
+        // One-based positions. All occurrences of an id survive, including identical rows.
+        private int[] firstMatch;
+        private int[] nextMatch;
+
+        public long retainedSize()
+        {
+            return INSTANCE_SIZE + sizeOf(ids.elements()) + sizeOf(parents.elements()) + sizeOf(firstMatch) + sizeOf(nextMatch);
+        }
+    }
+
+    private static final class Processor
+            implements TableFunctionDataProcessor
+    {
+        private static final long NULL_ID = Long.MIN_VALUE;
+        private static final long INSTANCE_SIZE = instanceSize(Processor.class);
+        private static final long INDEX_SIZE = instanceSize(Int2IntOpenHashMap.class);
+
+        private final MemoryContext memoryContext;
+        private final Level[] levels;
+        private final int[] cursors;
+        private int inputPosition;
+        private int buildLevel;
+        private Int2IntOpenHashMap heads;
+        private int indexPosition;
+        private int linkPosition;
+        private int depth;
+        private int rootPosition;
+
+        private Processor(int targetDepth, MemoryContext memoryContext)
+        {
+            this.memoryContext = memoryContext;
+            levels = new Level[targetDepth + 1];
+            Arrays.setAll(levels, _ -> new Level());
+            cursors = new int[levels.length];
+            buildLevel = targetDepth;
+            memoryContext.setBytes(retainedSize());
+        }
+
+        @Override
+        public TableFunctionProcessorState process(@Nullable List<Optional<Page>> input)
+        {
+            if (input != null) {
+                Page page = getOnlyElement(input).orElseThrow();
+                Block steps = page.getBlock(0);
+                Block ids = page.getBlock(1);
+                Block parents = page.getBlock(2);
+                int end = inputPosition + min(page.getPositionCount() - inputPosition, MAX_BATCH_SIZE);
+                for (; inputPosition < end; inputPosition++) {
+                    int step = INTEGER.getInt(steps, inputPosition);
+                    if (step != 0 && ids.isNull(inputPosition)) {
+                        continue;
+                    }
+                    levels[step].ids.add(ids.isNull(inputPosition) ? NULL_ID : INTEGER.getInt(ids, inputPosition));
+                    levels[step].parents.add(parents.isNull(inputPosition) ? NULL_ID : INTEGER.getInt(parents, inputPosition));
+                }
+                memoryContext.setBytes(retainedSize());
+                if (inputPosition < page.getPositionCount()) {
+                    return blocked(completedFuture(null));
+                }
+                inputPosition = 0;
+                return usedInput();
+            }
+
+            if (buildLevel > 0) {
+                for (int work = 0; work < MAX_BATCH_SIZE && buildLevel > 0; work++) {
+                    link();
+                }
+                return blocked(completedFuture(null));
+            }
+
+            PageBuilder output = new PageBuilder(ImmutableList.of(INTEGER, INTEGER, INTEGER));
+            Level roots = levels[0];
+            for (int work = 0; work < MAX_BATCH_SIZE && !output.isFull(); work++) {
+                if (depth == 0) {
+                    if (rootPosition == roots.ids.size()) {
+                        break;
+                    }
+                    cursors[1] = roots.firstMatch[rootPosition++];
+                    depth++;
+                    continue;
+                }
+                if (cursors[depth] == 0) {
+                    depth--;
+                    continue;
+                }
+                Level level = levels[depth];
+                int position = cursors[depth] - 1;
+                cursors[depth] = level.nextMatch[position];
+                if (depth < levels.length - 1) {
+                    depth++;
+                    cursors[depth] = level.firstMatch[position];
+                    continue;
+                }
+                output.declarePosition();
+                writeId(output.getBlockBuilder(0), roots.ids.getLong(rootPosition - 1));
+                INTEGER.writeInt(output.getBlockBuilder(1), (int) level.ids.getLong(position));
+                writeId(output.getBlockBuilder(2), level.parents.getLong(position));
+            }
+            if (!output.isEmpty()) {
+                return produced(output.build());
+            }
+            if (depth == 0 && rootPosition == roots.ids.size()) {
+                return FINISHED;
+            }
+            return blocked(completedFuture(null));
+        }
+
+        // Work backwards so a row is reachable only if it can complete a path of the target length.
+        private void link()
+        {
+            Level current = levels[buildLevel];
+            Level previous = levels[buildLevel - 1];
+            if (heads == null) {
+                // Pre-size the index for all distinct ids so no resize is needed during insertion.
+                int rows = current.ids.size();
+                int capacity = arraySize(rows, DEFAULT_LOAD_FACTOR) + 1;
+                memoryContext.setBytes(retainedSize() + INDEX_SIZE + 2 * sizeOfIntArray(capacity) +
+                        sizeOfIntArray(rows) + sizeOfIntArray(previous.ids.size()));
+                heads = new Int2IntOpenHashMap(rows);
+                current.nextMatch = new int[rows];
+                previous.firstMatch = new int[previous.ids.size()];
+            }
+            if (indexPosition < current.ids.size()) {
+                int position = indexPosition++;
+                if (current.firstMatch == null || current.firstMatch[position] != 0) {
+                    current.nextMatch[position] = heads.put((int) current.ids.getLong(position), position + 1);
+                }
+                return;
+            }
+            if (linkPosition < previous.ids.size()) {
+                long parent = previous.parents.getLong(linkPosition);
+                if (parent != NULL_ID) {
+                    previous.firstMatch[linkPosition] = heads.get((int) parent);
+                }
+                linkPosition++;
+                return;
+            }
+            heads = null;
+            indexPosition = 0;
+            linkPosition = 0;
+            buildLevel--;
+            memoryContext.setBytes(retainedSize());
+        }
+
+        private static void writeId(BlockBuilder builder, long id)
+        {
+            if (id == NULL_ID) {
+                builder.appendNull();
+            }
+            else {
+                INTEGER.writeInt(builder, (int) id);
+            }
+        }
+
+        // The operator accounts for the buffered PagesIndex and pending output separately.
+        private long retainedSize()
+        {
+            long bytes = INSTANCE_SIZE + sizeOf(levels) + sizeOf(cursors);
+            for (Level level : levels) {
+                bytes += level.retainedSize();
+            }
+            return bytes;
+        }
+    }
+}

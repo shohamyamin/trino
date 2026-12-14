@@ -22,6 +22,7 @@ import com.google.inject.Inject;
 import com.google.inject.Provider;
 import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.operator.table.ExcludeColumnsFunction.ExcludeColumnsFunctionHandle;
+import io.trino.operator.table.RecursiveStep;
 import io.trino.operator.table.SequenceFunction.SequenceFunctionHandle;
 import io.trino.operator.table.json.JsonTable.JsonTableFunctionHandle;
 import io.trino.spi.function.AggregationFunctionMetadata;
@@ -219,6 +220,9 @@ public class GlobalFunctionCatalog
         }
         if (functionHandle instanceof JsonTableFunctionHandle) {
             return getJsonTableFunctionProcessorProvider(metadata.get(), typeManager.get(), functionManager.get());
+        }
+        if (functionHandle instanceof RecursiveStep.Handle) {
+            return new RecursiveStep();
         }
 
         return null;

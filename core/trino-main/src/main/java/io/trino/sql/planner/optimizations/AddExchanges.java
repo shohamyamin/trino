@@ -30,6 +30,7 @@ import io.trino.cost.TableStatsProvider;
 import io.trino.cost.TaskCountEstimator;
 import io.trino.metadata.Metadata;
 import io.trino.operator.RetryPolicy;
+import io.trino.operator.table.RecursiveStep;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.GroupingProperty;
 import io.trino.spi.connector.LocalProperty;
@@ -459,7 +460,10 @@ public class AddExchanges
             }
             node.getSpecification().orElseThrow().orderingScheme().ifPresent(orderingScheme -> desiredProperties.addAll(orderingScheme.toLocalProperties()));
 
-            PlanWithProperties child = planChild(node, partitionedWithLocal(ImmutableSet.copyOf(partitionBy), desiredProperties));
+            // Gather the tagged union as a whole, not each recursive input separately.
+            PlanWithProperties child = planChild(node, node.getHandle().functionHandle() instanceof RecursiveStep.Handle
+                    ? PreferredProperties.any()
+                    : partitionedWithLocal(ImmutableSet.copyOf(partitionBy), desiredProperties));
 
             // TODO do not gather if already gathered
             if (!node.isPruneWhenEmpty()) {

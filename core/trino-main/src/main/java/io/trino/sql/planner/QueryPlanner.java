@@ -315,8 +315,18 @@ class QueryPlanner
 
         // unroll recursion
         int maxRecursionDepth = getMaxRecursionDepth(session);
+        Optional<RecursiveStepPlanner> indexedStep = Optional.empty();
+        if (!union.isDistinct() && types == null && outerContext.isEmpty()) {
+            indexedStep = RecursiveStepPlanner.match(union, anchorPlan, recursionStepPlan, analysis, plannerContext.getMetadata(), session);
+        }
         for (int i = 0; i < maxRecursionDepth; i++) {
-            recursionSteps.add(copy(recursionStep, mappings));
+            // Keep the ordinary unrolling for the final convergence check.
+            if (indexedStep.isPresent()) {
+                recursionSteps.add(indexedStep.get().plan(i + 1, symbolAllocator, idAllocator));
+            }
+            else {
+                recursionSteps.add(copy(recursionStep, mappings));
+            }
             NodeAndMappings replacement = copy(recursionStep, mappings);
 
             // if the recursion step plan has duplicate output symbols, add projection on top to make the symbols unique
