@@ -75,9 +75,14 @@ public class GroupedAggregator
         return finalType;
     }
 
-    public void processPage(int groupCount, int[] groupIds, Page page)
+    public void setGroupCount(int groupCount)
     {
         accumulator.setGroupCount(groupCount);
+    }
+
+    public void processPage(int groupCount, int[] groupIds, Page page)
+    {
+        setGroupCount(groupCount);
 
         if (step.isInputRaw()) {
             Page arguments = page.getColumns(inputChannels);

@@ -39,6 +39,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static java.util.Objects.requireNonNull;
 
@@ -319,12 +320,19 @@ public class AggregationNode
         private final List<Symbol> groupingKeys;
         private final int groupingSetCount;
         private final Set<Integer> globalGroupingSets;
+        private final Optional<Symbol> mixedDistinctGroupId;
+
+        public GroupingSetDescriptor(Collection<Symbol> groupingKeys, int groupingSetCount, Set<Integer> globalGroupingSets)
+        {
+            this(groupingKeys, groupingSetCount, globalGroupingSets, Optional.empty());
+        }
 
         @JsonCreator
         public GroupingSetDescriptor(
                 @JsonProperty("groupingKeys") Collection<Symbol> groupingKeys,
                 @JsonProperty("groupingSetCount") int groupingSetCount,
-                @JsonProperty("globalGroupingSets") Set<Integer> globalGroupingSets)
+                @JsonProperty("globalGroupingSets") Set<Integer> globalGroupingSets,
+                @JsonProperty("mixedDistinctGroupId") Optional<Symbol> mixedDistinctGroupId)
         {
             requireNonNull(globalGroupingSets, "globalGroupingSets is null");
             checkArgument(groupingSetCount > 0, "grouping set count must be larger than 0");
@@ -337,6 +345,20 @@ public class AggregationNode
             this.groupingKeys = ImmutableList.copyOf(groupingKeys);
             this.groupingSetCount = groupingSetCount;
             this.globalGroupingSets = ImmutableSet.copyOf(globalGroupingSets);
+            mixedDistinctGroupId.ifPresent(symbol -> checkArgument(
+                    groupingSetCount == 1 && globalGroupingSets.isEmpty() && groupingKeys.contains(symbol) && symbol.type().equals(BIGINT),
+                    "Mixed distinct group id must be a BIGINT key of a single non-global grouping set"));
+            this.mixedDistinctGroupId = mixedDistinctGroupId;
+        }
+
+        /**
+         * Only the inner aggregation of a mixed distinct rewrite has this key. All groups are
+         * needed, but its aggregate values are consumed only where the key is zero.
+         */
+        @JsonProperty
+        public Optional<Symbol> getMixedDistinctGroupId()
+        {
+            return mixedDistinctGroupId;
         }
 
         @JsonProperty

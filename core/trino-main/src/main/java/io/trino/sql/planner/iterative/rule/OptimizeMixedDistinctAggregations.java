@@ -33,6 +33,7 @@ import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
+import io.trino.sql.planner.plan.AggregationNode.GroupingSetDescriptor;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.ProjectNode;
@@ -59,7 +60,6 @@ import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.PRE_AGGREGATE;
 import static io.trino.sql.planner.iterative.rule.DistinctAggregationStrategyChooser.createDistinctAggregationStrategyChooser;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
-import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
 import static java.util.Map.Entry.comparingByValue;
 
@@ -334,7 +334,7 @@ public class OptimizeMixedDistinctAggregations
         // The inner AggregateNode aggregates on the symbols that the original AggregationNode aggregated on.
         // Outer aggregation node will aggregate on the output symbols of this new node
         //
-        Set<Symbol> innerAggregationGropingKeys = ImmutableSet.<Symbol>builder()
+        Set<Symbol> innerAggregationGroupingKeys = ImmutableSet.<Symbol>builder()
                 .addAll(node.getGroupingKeys())
                 .addAll(originalDistinctAggregationArguments)
                 .add(groupSymbol).build();
@@ -342,7 +342,7 @@ public class OptimizeMixedDistinctAggregations
                 context.getIdAllocator().getNextId(),
                 groupIdNode,
                 innerAggregations.buildOrThrow(),
-                singleGroupingSet(ImmutableList.copyOf(innerAggregationGropingKeys)),
+                new GroupingSetDescriptor(innerAggregationGroupingKeys, 1, ImmutableSet.of(), hasNonDistinctAggregation ? Optional.of(groupSymbol) : Optional.empty()),
                 ImmutableList.of(),
                 SINGLE,
                 Optional.empty());

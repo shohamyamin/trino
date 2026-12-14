@@ -37,6 +37,7 @@ import io.trino.sql.planner.OptimizerConfig.JoinReorderingStrategy;
 import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.assertions.RowNumberSymbolMatcher;
+import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode.DistributionType;
@@ -126,6 +127,38 @@ public class TestAddExchangesPlans
         PlanTester planTester = PlanTester.create(session);
         planTester.createCatalog("tpch", new TpchConnectorFactory(1), ImmutableMap.of());
         return planTester;
+    }
+
+    @Test
+    public void testMixedDistinctGroupIdThroughExchange()
+    {
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .build();
+        assertPlanWithSession(
+                "SELECT count(*), sum(totalprice), count(DISTINCT orderkey), count(DISTINCT custkey) FROM orders",
+                session,
+                false,
+                anyTree(tableScan("orders")),
+                plan -> assertThat(PlanNodeSearcher.searchFrom(plan.getRoot())
+                        .whereIsInstanceOfAny(AggregationNode.class)
+                        .findAll().stream()
+                        .map(AggregationNode.class::cast)
+                        .filter(node -> node.getGroupingSets().getMixedDistinctGroupId().isPresent()))
+                        .allSatisfy(node -> {
+                            assertThat(node.getGroupingKeys()).contains(node.getGroupingSets().getMixedDistinctGroupId().orElseThrow());
+                            assertThat(node.getAggregations().values()).hasSize(2).allMatch(aggregation -> aggregation.getMask().isEmpty());
+                        })
+                        .extracting(AggregationNode::getStep)
+                        .containsExactlyInAnyOrder(PARTIAL, Step.FINAL));
+        assertPlanWithSession(
+                "SELECT count(*), sum(totalprice) FROM orders GROUP BY GROUPING SETS ((orderkey), (custkey))",
+                session,
+                false,
+                anyTree(tableScan("orders")),
+                plan -> assertThat(PlanNodeSearcher.searchFrom(plan.getRoot())
+                        .where(node -> node instanceof AggregationNode aggregation && aggregation.getGroupingSets().getMixedDistinctGroupId().isPresent())
+                        .findAll()).isEmpty());
     }
 
     @Test

@@ -50,6 +50,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.Spiller;
 import io.trino.spiller.SpillerFactory;
+import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.TestingTaskContext;
@@ -100,6 +101,7 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.testing.MaterializedResult.resultBuilder;
@@ -1029,6 +1031,112 @@ public class TestHashAggregationOperator
 
         assertThat(driverContext.getMemoryUsage()).isEqualTo(0);
         assertThat(driverContext.getRevocableMemoryUsage()).isEqualTo(0);
+    }
+
+    @Test
+    public void testMixedDistinctAggregateStates()
+    {
+        List<Page> input = rowPagesBuilder(BIGINT, BIGINT, BIGINT)
+                .addBlocksPage(createRepeatedValuesBlock(1, 3), createLongsBlock(3, 3, 5), createLongsBlock(8, 9, 10))
+                .addBlocksPage(createRepeatedValuesBlock(0, 3), createLongsBlock(3, 3, 5), createLongsBlock(1L, 2L, null))
+                .addBlocksPage(createLongsBlock(2, 0, 1, 0, 0), createLongsBlock(3L, null, 3L, 3L, null), createLongsBlock(4L, null, 5L, 7L, 9L))
+                .build();
+        MaterializedResult expected = resultBuilder(BIGINT, BIGINT, BIGINT, BIGINT)
+                .row(3L, 1L, 0L, null)
+                .row(5L, 1L, 0L, null)
+                .row(3L, 2L, 0L, null)
+                .row(3L, 0L, 3L, 10L)
+                .row(5L, 0L, 1L, null)
+                .row(null, 0L, 2L, 9L)
+                .build();
+        assertOperatorEqualsIgnoreOrder(mixedDistinctFactory(SINGLE, true).duplicate(), createDriverContext(), input, expected, false);
+        assertOperatorEqualsIgnoreOrder(mixedDistinctFactory(SINGLE, true), createDriverContext(),
+                ImmutableList.of(new Page(createLongsBlock(1L, 2L, null), createLongsBlock(3, 3, 3), createLongsBlock(4, 5, 6))),
+                resultBuilder(BIGINT, BIGINT, BIGINT, BIGINT)
+                        .row(3L, 1L, 0L, null)
+                        .row(3L, 2L, 0L, null)
+                        .row(3L, null, 0L, null)
+                        .build(), false);
+
+        // Flush every page, including a partition containing only distinct groups.
+        List<Page> partial = toPages(mixedDistinctFactory(PARTIAL, true), createDriverContext(), input, false);
+        assertThat(partial).hasSize(3);
+        assertOperatorEqualsIgnoreOrder(mixedDistinctFactory(FINAL, true), createDriverContext(), partial, expected, false);
+
+        // FINAL must also ignore non-empty off-lane states when adaptive partial aggregation skips hashing.
+        PartialAggregationController controller = new PartialAggregationController(DataSize.ofBytes(1), 0.8);
+        controller.onFlush(2, 1, OptionalLong.of(1));
+        DriverContext context = createDriverContext();
+        List<Page> skipped = toPages(mixedDistinctFactory(PARTIAL, true, Optional.of(controller)), context, input, false);
+        assertInputRowsWithPartialAggregationDisabled(context, 11);
+        assertOperatorEqualsIgnoreOrder(mixedDistinctFactory(FINAL, true), createDriverContext(), skipped, expected, false);
+        assertOperatorEqualsIgnoreOrder(mixedDistinctFactory(SINGLE, false), createDriverContext(), input.subList(0, 1),
+                resultBuilder(BIGINT, BIGINT, BIGINT, BIGINT)
+                        .row(3L, 1L, 2L, 17L)
+                        .row(5L, 1L, 1L, 10L)
+                        .build(), false);
+    }
+
+    @Test
+    public void testMixedDistinctStateMemory()
+            throws Exception
+    {
+        int count = 100_000;
+        Page distinct = new Page(createRepeatedValuesBlock(1, count), createLongSequenceBlock(0, count), createRepeatedValuesBlock(42, count));
+        Page ordinary = new Page(createRepeatedValuesBlock(0, 100), createLongSequenceBlock(0, 100), createLongSequenceBlock(0, 100));
+        try (Operator compact = mixedDistinctFactory(SINGLE, true).createOperator(createDriverContext());
+                Operator regular = mixedDistinctFactory(SINGLE, false).createOperator(createDriverContext())) {
+            for (Operator operator : ImmutableList.of(compact, regular)) {
+                operator.addInput(distinct);
+                operator.addInput(ordinary);
+                operator.addInput(ordinary);
+            }
+            var compactBuilder = (InMemoryHashAggregationBuilder) ((HashAggregationOperator) compact).getAggregationBuilder();
+            var regularBuilder = (InMemoryHashAggregationBuilder) ((HashAggregationOperator) regular).getAggregationBuilder();
+            assertThat(compactBuilder.getGroupCount()).isEqualTo(regularBuilder.getGroupCount()).isEqualTo(count + 100);
+            assertThat(regularBuilder.getSizeInMemory() - compactBuilder.getSizeInMemory()).isGreaterThan((long) count * Long.BYTES);
+
+            List<Page> output = toPages(compact, emptyIterator());
+            assertThat(output.stream().mapToInt(Page::getPositionCount).sum()).isEqualTo(count + 100);
+            for (Page page : output) {
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    if (BIGINT.getLong(page.getBlock(1), position) == 0) {
+                        assertThat(BIGINT.getLong(page.getBlock(2), position)).isEqualTo(2);
+                        assertThat(BIGINT.getLong(page.getBlock(3), position)).isEqualTo(2 * BIGINT.getLong(page.getBlock(0), position));
+                    }
+                }
+            }
+        }
+    }
+
+    private OperatorFactory mixedDistinctFactory(Step step, boolean compact)
+    {
+        return mixedDistinctFactory(step, compact, Optional.empty());
+    }
+
+    private OperatorFactory mixedDistinctFactory(Step step, boolean compact, Optional<PartialAggregationController> controller)
+    {
+        int groupIdChannel = step.isInputRaw() ? 0 : 1;
+        return new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("mixed"),
+                ImmutableList.of(BIGINT, BIGINT),
+                ImmutableList.of(step.isInputRaw() ? 1 : 0, groupIdChannel),
+                ImmutableList.of(),
+                step,
+                false,
+                ImmutableList.of(
+                        COUNT.createAggregatorFactory(step, step.isInputRaw() ? ImmutableList.of() : ImmutableList.of(2), OptionalInt.empty()),
+                        LONG_SUM.createAggregatorFactory(step, ImmutableList.of(step.isInputRaw() ? 2 : 3), OptionalInt.empty())),
+                OptionalInt.empty(),
+                compact ? OptionalInt.of(groupIdChannel) : OptionalInt.empty(),
+                100,
+                Optional.of(DataSize.ofBytes(1)),
+                false,
+                DataSize.ofBytes(0),
+                new DummySpillerFactory(),
+                hashStrategyCompiler,
+                controller);
     }
 
     @Test

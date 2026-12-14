@@ -13,12 +13,14 @@
  */
 package io.trino.sql.query;
 
+import io.trino.Session;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -40,6 +42,28 @@ public class TestDistinctAggregations
     {
         assertions.close();
         assertions = null;
+    }
+
+    @Test
+    public void testMixedDistinctPreAggregation()
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .build();
+        assertThat(assertions.query(session, """
+                SELECT k, count(*), count(x), sum(x), count(DISTINCT x), count(DISTINCT y)
+                FROM (VALUES (1, 2, 9), (1, 2, NULL), (1, NULL, 6), (NULL, NULL, 7), (NULL, NULL, 7)) t(k, x, y)
+                GROUP BY k
+                """))
+                .matches("""
+                        VALUES (1, BIGINT '3', BIGINT '2', BIGINT '4', BIGINT '1', BIGINT '2'),
+                               (NULL, BIGINT '2', BIGINT '0', NULL, BIGINT '0', BIGINT '1')
+                        """);
+        assertThat(assertions.query(session, """
+                SELECT count(*), sum(x), count(DISTINCT x), count(DISTINCT y)
+                FROM (VALUES (1, 2)) t(x, y) WHERE false
+                """))
+                .matches("VALUES (BIGINT '0', CAST(NULL AS BIGINT), BIGINT '0', BIGINT '0')");
     }
 
     @Test

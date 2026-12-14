@@ -31,6 +31,7 @@ import io.trino.sql.planner.plan.AggregationNode;
 import java.io.Closeable;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 
 import static com.google.common.base.Verify.verify;
 import static java.util.Objects.requireNonNull;
@@ -152,6 +153,7 @@ public class MergingHashAggregationBuilder
                 operatorContext,
                 Optional.of(DataSize.succinctBytes(0)),
                 Optional.of(overwriteIntermediateChannelOffset),
+                OptionalInt.empty(),
                 hashStrategyCompiler,
                 // TODO: merging should also yield on memory reservations
                 () -> true,

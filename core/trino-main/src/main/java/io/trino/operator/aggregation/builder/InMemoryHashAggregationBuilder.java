@@ -19,6 +19,7 @@ import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.array.IntBigArray;
+import io.trino.array.LongBigArray;
 import io.trino.operator.AggregationMetrics;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHash;
@@ -33,7 +34,9 @@ import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.GroupedAggregator;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import it.unimi.dsi.fastutil.ints.AbstractIntIterator;
@@ -43,8 +46,10 @@ import it.unimi.dsi.fastutil.ints.IntIterators;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
 
+import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.Objects.requireNonNull;
@@ -60,6 +65,7 @@ public class InMemoryHashAggregationBuilder
     private final OptionalLong maxPartialMemory;
     private final UpdateMemory updateMemory;
     private final AggregationMetrics aggregationMetrics;
+    private final MixedDistinctGroups mixedDistinctGroups;
 
     private boolean full;
 
@@ -85,6 +91,7 @@ public class InMemoryHashAggregationBuilder
                 operatorContext,
                 maxPartialMemory,
                 Optional.empty(),
+                OptionalInt.empty(),
                 hashStrategyCompiler,
                 updateMemory,
                 aggregationMetrics);
@@ -100,6 +107,7 @@ public class InMemoryHashAggregationBuilder
             OperatorContext operatorContext,
             Optional<DataSize> maxPartialMemory,
             Optional<Integer> unspillIntermediateChannelOffset,
+            OptionalInt mixedDistinctGroupIdChannel,
             FlatHashStrategyCompiler hashStrategyCompiler,
             UpdateMemory updateMemory,
             AggregationMetrics aggregationMetrics)
@@ -131,6 +139,16 @@ public class InMemoryHashAggregationBuilder
             }
         }
         groupedAggregators = builder.build();
+        if (mixedDistinctGroupIdChannel.isPresent()) {
+            mixedDistinctGroups = new MixedDistinctGroups(mixedDistinctGroupIdChannel.orElseThrow());
+            // There may be no input for the ordinary aggregates, even on a non-empty partition.
+            for (GroupedAggregator aggregator : groupedAggregators) {
+                aggregator.setGroupCount(1);
+            }
+        }
+        else {
+            mixedDistinctGroups = null;
+        }
         this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
     }
 
@@ -140,19 +158,31 @@ public class InMemoryHashAggregationBuilder
     @Override
     public Work<?> processPage(Page page)
     {
-        if (groupedAggregators.isEmpty()) {
+        if (groupedAggregators.isEmpty() || (mixedDistinctGroups != null && mixedDistinctGroups.isDistinctOnly(page))) {
             return new MeasuredGroupByHashWork<>(groupByHash.addPage(page.getColumns(groupByChannels)), aggregationMetrics);
         }
         return new TransformWork<>(
                 new MeasuredGroupByHashWork<>(groupByHash.getGroupIds(page.getColumns(groupByChannels)), aggregationMetrics),
                 groupByIdBlock -> {
-                    int groupCount = groupByHash.getGroupCount();
-                    for (GroupedAggregator groupedAggregator : groupedAggregators) {
-                        groupedAggregator.processPage(groupCount, groupByIdBlock, page);
-                    }
+                    processAggregations(page, groupByIdBlock);
                     // we do not need any output from TransformWork for this case
                     return null;
                 });
+    }
+
+    private void processAggregations(Page page, int[] groupIds)
+    {
+        int groupCount = groupByHash.getGroupCount();
+        if (mixedDistinctGroups != null) {
+            page = mixedDistinctGroups.selectAndRemap(page, groupIds);
+            if (page.getPositionCount() == 0) {
+                return;
+            }
+            groupCount = mixedDistinctGroups.groupCount;
+        }
+        for (GroupedAggregator aggregator : groupedAggregators) {
+            aggregator.processPage(groupCount, groupIds, page);
+        }
     }
 
     @Override
@@ -182,6 +212,9 @@ public class InMemoryHashAggregationBuilder
     public long getSizeInMemory()
     {
         long sizeInMemory = groupByHash.getEstimatedSize();
+        if (mixedDistinctGroups != null) {
+            sizeInMemory += mixedDistinctGroups.getRetainedSizeInBytes();
+        }
         for (GroupedAggregator groupedAggregator : groupedAggregators) {
             sizeInMemory += groupedAggregator.getEstimatedSize();
         }
@@ -280,10 +313,11 @@ public class InMemoryHashAggregationBuilder
                 groupByHash.appendValuesTo(groupId, pageBuilder);
 
                 pageBuilder.declarePosition();
+                int stateId = mixedDistinctGroups == null ? groupId : mixedDistinctGroups.stateId(groupId);
                 for (int i = 0; i < groupedAggregators.size(); i++) {
                     GroupedAggregator groupedAggregator = groupedAggregators.get(i);
                     BlockBuilder output = pageBuilder.getBlockBuilder(groupByChannels.length + i);
-                    groupedAggregator.evaluate(groupId, output);
+                    groupedAggregator.evaluate(stateId, output);
                 }
 
                 if (appendRawHash) {
@@ -352,5 +386,97 @@ public class InMemoryHashAggregationBuilder
             types.add(factory.getOutputType());
         }
         return types.build();
+    }
+
+    private static final class MixedDistinctGroups
+    {
+        private static final int INSTANCE_SIZE = instanceSize(MixedDistinctGroups.class);
+
+        private final int channel;
+        // GroupByHash assigns new IDs in input order. Each word stores a bitmap of 32 ordinary
+        // groups in its low half and the first dense state ID for that bitmap in its high half.
+        private final LongBigArray groups = new LongBigArray();
+        private int lastOrdinaryGroup = -1;
+        // Slot zero is never updated. Every distinct-only group evaluates this empty state.
+        private int groupCount = 1;
+
+        public MixedDistinctGroups(int channel)
+        {
+            this.channel = channel;
+        }
+
+        public long getRetainedSizeInBytes()
+        {
+            return INSTANCE_SIZE + groups.sizeOf();
+        }
+
+        public boolean isDistinctOnly(Page page)
+        {
+            Block block = page.getBlock(channel);
+            return page.getPositionCount() == 0 || (block instanceof RunLengthEncodedBlock && !isOrdinary(block, 0));
+        }
+
+        private static boolean isOrdinary(Block block, int position)
+        {
+            return !block.isNull(position) && BIGINT.getLong(block, position) == 0;
+        }
+
+        public Page selectAndRemap(Page page, int[] groupIds)
+        {
+            Block block = page.getBlock(channel);
+            if (block instanceof RunLengthEncodedBlock) {
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    groupIds[position] = register(groupIds[position]);
+                }
+                return page;
+            }
+
+            // Exchanges can mix lanes, or produce pages with no ordinary rows at all.
+            int[] positions = null;
+            int selected = 0;
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                if (isOrdinary(block, position)) {
+                    if (positions == null) {
+                        positions = new int[page.getPositionCount()];
+                    }
+                    positions[selected] = position;
+                    groupIds[selected] = register(groupIds[position]);
+                    selected++;
+                }
+            }
+            if (positions == null) {
+                return new Page(0);
+            }
+            return selected == page.getPositionCount() ? page : page.getPositions(positions, 0, selected);
+        }
+
+        private int register(int groupId)
+        {
+            if (groupId <= lastOrdinaryGroup) {
+                return stateId(groupId);
+            }
+            lastOrdinaryGroup = groupId;
+            int index = groupId / Integer.SIZE;
+            groups.ensureCapacity(index + 1);
+            long word = groups.get(index);
+            if (word == 0) {
+                word = (long) groupCount << Integer.SIZE;
+            }
+            groups.set(index, word | (1L << (groupId % Integer.SIZE)));
+            return groupCount++;
+        }
+
+        public int stateId(int groupId)
+        {
+            if (groupId > lastOrdinaryGroup) {
+                return 0;
+            }
+            long word = groups.get(groupId / Integer.SIZE);
+            long bit = 1L << (groupId % Integer.SIZE);
+            if ((word & bit) == 0) {
+                return 0;
+            }
+            return (int) (word >>> Integer.SIZE) + Long.bitCount(word & (bit - 1));
+        }
     }
 }

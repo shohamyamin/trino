@@ -418,6 +418,11 @@ public class LocalExecutionPlanner
 {
     private static final Logger log = Logger.get(LocalExecutionPlanner.class);
 
+    private static final Set<CatalogSchemaFunctionName> COMPACT_MIXED_DISTINCT_AGGREGATES = ImmutableSet.of(
+            builtinFunctionName("count"),
+            builtinFunctionName("count_if"),
+            builtinFunctionName("sum"));
+
     private final PlannerContext plannerContext;
     private final Metadata metadata;
     private final Optional<ExplainAnalyzeContext> explainAnalyzeContext;
@@ -3397,6 +3402,7 @@ public class LocalExecutionPlanner
                         groupingSymbols,
                         PARTIAL,
                         Optional.empty(),
+                        OptionalInt.empty(),
                         source,
                         false,
                         false,
@@ -3474,6 +3480,7 @@ public class LocalExecutionPlanner
                         groupingSymbols,
                         FINAL,
                         Optional.empty(),
+                        OptionalInt.empty(),
                         source,
                         false,
                         false,
@@ -4063,6 +4070,7 @@ public class LocalExecutionPlanner
                     node.getGroupingKeys(),
                     node.getStep(),
                     node.getGroupIdSymbol(),
+                    mixedDistinctGroupIdChannel(node, source, spillEnabled),
                     source,
                     node.hasDefaultOutput(),
                     spillEnabled,
@@ -4076,6 +4084,26 @@ public class LocalExecutionPlanner
             return new PhysicalOperation(operatorFactory, mappings.buildOrThrow(), source);
         }
 
+        private OptionalInt mixedDistinctGroupIdChannel(AggregationNode node, PhysicalOperation source, boolean spillEnabled)
+        {
+            Optional<Symbol> groupId = node.getGroupingSets().getMixedDistinctGroupId();
+            if (groupId.isEmpty() || spillEnabled || getRetryPolicy(session) != NONE || node.getAggregations().isEmpty()) {
+                return OptionalInt.empty();
+            }
+            for (Aggregation aggregation : node.getAggregations().values()) {
+                ResolvedFunction function = aggregation.getResolvedFunction();
+                if (aggregation.isDistinct() ||
+                        aggregation.getMask().isPresent() ||
+                        aggregation.getFilter().isPresent() ||
+                        aggregation.getOrderingScheme().isPresent() ||
+                        !function.deterministic() ||
+                        !COMPACT_MIXED_DISTINCT_AGGREGATES.contains(function.name())) {
+                    return OptionalInt.empty();
+                }
+            }
+            return OptionalInt.of(source.symbolToChannel(groupId.orElseThrow()));
+        }
+
         private OperatorFactory createHashAggregationOperatorFactory(
                 PlanNodeId planNodeId,
                 Map<Symbol, Aggregation> aggregations,
@@ -4083,6 +4111,7 @@ public class LocalExecutionPlanner
                 List<Symbol> groupBySymbols,
                 Step step,
                 Optional<Symbol> groupIdSymbol,
+                OptionalInt mixedDistinctGroupIdChannel,
                 PhysicalOperation source,
                 boolean hasDefaultOutput,
                 boolean spillEnabled,
@@ -4146,6 +4175,7 @@ public class LocalExecutionPlanner
                     hasDefaultOutput,
                     aggregatorFactories,
                     groupIdChannel,
+                    mixedDistinctGroupIdChannel,
                     expectedGroups,
                     maxPartialAggregationMemorySize,
                     spillEnabled,

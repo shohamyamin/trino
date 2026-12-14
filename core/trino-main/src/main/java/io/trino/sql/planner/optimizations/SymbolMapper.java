@@ -28,6 +28,7 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
+import io.trino.sql.planner.plan.AggregationNode.GroupingSetDescriptor;
 import io.trino.sql.planner.plan.ApplyNode;
 import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.DistinctLimitNode;
@@ -75,7 +76,6 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static io.trino.sql.planner.plan.AggregationNode.groupingSets;
 import static java.util.Objects.requireNonNull;
 
 public class SymbolMapper
@@ -208,10 +208,11 @@ public class SymbolMapper
                 .setId(newNodeId)
                 .setSource(source)
                 .setAggregations(aggregations.buildOrThrow())
-                .setGroupingSets(groupingSets(
+                .setGroupingSets(new GroupingSetDescriptor(
                         mapAndDistinct(node.getGroupingKeys()),
                         node.getGroupingSetCount(),
-                        node.getGlobalGroupingSets()))
+                        node.getGlobalGroupingSets(),
+                        node.getGroupingSets().getMixedDistinctGroupId().map(this::map)))
                 .setPreGroupedSymbols(mapAndDistinct(node.getPreGroupedSymbols()))
                 .setGroupIdSymbol(node.getGroupIdSymbol().map(this::map))
                 .build();
