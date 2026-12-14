@@ -148,6 +148,7 @@ import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -1256,11 +1257,10 @@ public class IcebergPageSourceProvider
             }
 
             MessageType requestedSchema = getMessageType(columnsForRead, fileSchema.getName(), parquetIdToFieldName);
-            Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, requestedSchema);
+            MessageColumnIO messageColumnIO = getColumnIO(fileSchema, requestedSchema);
+            Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(messageColumnIO);
             TupleDomain<ColumnDescriptor> parquetTupleDomain = options.isIgnoreStatistics() ? TupleDomain.all() : getParquetTupleDomain(descriptorsByPath, effectivePredicate);
             TupleDomainParquetPredicate parquetPredicate = buildPredicate(requestedSchema, parquetTupleDomain, descriptorsByPath, UTC);
-
-            MessageColumnIO messageColumnIO = getColumnIO(fileSchema, requestedSchema);
 
             Map<Integer, Integer> baseColumnIdToOrdinal = new HashMap<>();
             TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
@@ -1511,15 +1511,27 @@ public class IcebergPageSourceProvider
         }
     }
 
-    private static MessageType getMessageType(List<IcebergColumnHandle> regularColumns, String fileSchemaName, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
+    @VisibleForTesting
+    static MessageType getMessageType(List<IcebergColumnHandle> regularColumns, String fileSchemaName, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
     {
-        return projectSufficientColumns(regularColumns).stream()
+        List<org.apache.parquet.schema.Type> fields = projectSufficientColumns(regularColumns).stream()
                 .map(column -> getColumnType(column, parquetIdToField))
                 .filter(Optional::isPresent)
                 .map(Optional::get)
-                .map(type -> new MessageType(fileSchemaName, type))
-                .reduce(MessageType::union)
-                .orElse(new MessageType(fileSchemaName, ImmutableList.of()));
+                .collect(toImmutableList());
+
+        // Union only merges fields with the same physical name (including sibling projections
+        // and names lowercased by MetadataReader). Otherwise it repeatedly copies the prefix.
+        Set<String> names = HashSet.newHashSet(fields.size());
+        for (org.apache.parquet.schema.Type field : fields) {
+            if (!names.add(field.getName())) {
+                return fields.stream()
+                        .map(type -> new MessageType(fileSchemaName, type))
+                        .reduce(MessageType::union)
+                        .orElseThrow();
+            }
+        }
+        return new MessageType(fileSchemaName, fields);
     }
 
     private static ReaderPageSourceWithRowPositions createAvroPageSource(

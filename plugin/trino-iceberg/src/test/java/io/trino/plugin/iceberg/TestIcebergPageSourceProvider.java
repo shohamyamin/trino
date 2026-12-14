@@ -15,6 +15,7 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
@@ -45,6 +46,7 @@ import io.trino.spi.BlocksHashFactory;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
@@ -65,8 +67,12 @@ import org.apache.iceberg.data.avro.DataWriter;
 import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.types.Types;
+import org.apache.parquet.io.MessageColumnIO;
+import org.apache.parquet.schema.MessageType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -85,23 +91,138 @@ import static io.trino.hdfs.HdfsTestUtils.HDFS_ENVIRONMENT;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_STATS;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
+import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
+import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
 import static io.trino.plugin.iceberg.IcebergFileFormat.AVRO;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
+import static io.trino.plugin.iceberg.IcebergPageSourceProvider.getMessageType;
 import static io.trino.plugin.iceberg.IcebergTestUtils.ENCRYPTION_MANAGER_FACTORY;
 import static io.trino.plugin.iceberg.IcebergTestUtils.FILE_IO_FACTORY;
+import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static org.apache.iceberg.types.Types.NestedField.optional;
+import static org.apache.parquet.schema.MessageTypeParser.parseMessageType;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestIcebergPageSourceProvider
 {
     private static final OrcReaderConfig ORC_READER_CONFIG = new OrcReaderConfig();
     private static final ParquetReaderConfig PARQUET_READER_CONFIG = new ParquetReaderConfig();
+
+    @Test
+    void testParquetProjectionOrder()
+    {
+        Schema tableSchema = new Schema(
+                optional(1, "renamed", Types.LongType.get()),
+                optional(2, "added", Types.LongType.get()),
+                optional(3, "label", Types.StringType.get()));
+        List<IcebergColumnHandle> columns = getProjectedColumns(tableSchema, TESTING_TYPE_MANAGER, ImmutableSet.of(3, 2, 1));
+        MessageType key = parseMessageType("message file { required int64 key = 1; }");
+        MessageType label = parseMessageType("message file { optional binary label (STRING) = 3; }");
+        assertThat(getMessageType(columns, "file", ImmutableMap.of(1, key.getType(0), 3, label.getType(0))))
+                .isEqualTo(label.union(key));
+        assertThat(getMessageType(columns, "file", ImmutableMap.of())).isEqualTo(new MessageType("file"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testParquetProjection(boolean projectBothSiblings, @TempDir Path tempDir)
+            throws IOException
+    {
+        MessageType fileSchema = parseMessageType(
+                """
+                message file {
+                  required int64 old_key = 1;
+                  optional group old_row = 2 {
+                    optional int64 a = 3;
+                    optional int64 b = 4;
+                  }
+                }
+                """);
+        Slice data = writeParquetFile(
+                ParquetWriterOptions.builder().build(),
+                fileSchema,
+                ImmutableMap.of(
+                        ImmutableList.of("old_key"), BIGINT,
+                        ImmutableList.of("old_row", "a"), BIGINT,
+                        ImmutableList.of("old_row", "b"), BIGINT),
+                ImmutableList.of(new Page(
+                        createBigintBlock(11),
+                        RowBlock.fromFieldBlocks(1, new Block[] {createBigintBlock(22), createBigintBlock(33)}))));
+        Path path = Files.write(tempDir.resolve("data.parquet"), data.getBytes());
+        LocalInputFile inputFile = new LocalInputFile(path.toFile());
+
+        Schema tableSchema = new Schema(
+                optional(1, "key", Types.LongType.get()),
+                optional(2, "payload", Types.StructType.of(
+                        optional(3, "a", Types.LongType.get()),
+                        optional(4, "renamed", Types.LongType.get()))),
+                optional(5, "added", Types.LongType.get()));
+        List<IcebergColumnHandle> columns = getProjectedColumns(
+                tableSchema,
+                TESTING_TYPE_MANAGER,
+                projectBothSiblings ? ImmutableSet.of(4, 5, 1, 3) : ImmutableSet.of(4, 5, 1));
+        IcebergPageSourceProvider provider = createPageSourceProvider(MemoryContext.NO_LIMIT);
+        try (ConnectorPageSource pageSource = provider.createPageSource(
+                createSession(),
+                columns,
+                tableSchema,
+                PartitionSpec.unpartitioned(),
+                new PartitionData(new Object[] {}),
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                TupleDomain.all(),
+                TupleDomain.all(),
+                inputFile.location().toString(),
+                0,
+                inputFile.length(),
+                inputFile.length(),
+                1,
+                PARQUET,
+                new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of()),
+                OptionalLong.of(0),
+                OptionalLong.empty(),
+                Optional.empty(),
+                newSimpleAggregatedMemoryContext(),
+                Optional.empty())) {
+            SourcePage page = pageSource.getNextSourcePage();
+            assertThat(page.getPositionCount()).isOne();
+            assertThat(BIGINT.getLong(page.getBlock(0), 0)).isEqualTo(33);
+            assertThat(page.getBlock(1).isNull(0)).isTrue();
+            assertThat(BIGINT.getLong(page.getBlock(2), 0)).isEqualTo(11);
+            if (projectBothSiblings) {
+                assertThat(BIGINT.getLong(page.getBlock(3), 0)).isEqualTo(22);
+            }
+        }
+    }
+
+    @Test
+    void testParquetProjectionWithCaseCollision()
+            throws IOException
+    {
+        Slice data = writeParquetFile(
+                ParquetWriterOptions.builder().build(),
+                parseMessageType("message file { required int64 Value = 1; optional int64 value = 2; }"),
+                ImmutableMap.of(ImmutableList.of("Value"), BIGINT, ImmutableList.of("value"), BIGINT),
+                ImmutableList.of(new Page(createBigintBlock(11), createBigintBlock(22))));
+        MessageType fileSchema = MetadataReader.readFooter(new RecordingParquetDataSource(data), Optional.empty()).getFileMetaData().getSchema();
+        Schema tableSchema = new Schema(optional(1, "first", Types.LongType.get()), optional(2, "second", Types.LongType.get()));
+        MessageType requested = getMessageType(
+                getProjectedColumns(tableSchema, TESTING_TYPE_MANAGER, ImmutableSet.of(1, 2)),
+                fileSchema.getName(),
+                ImmutableMap.of(1, fileSchema.getType(0), 2, fileSchema.getType(1)));
+
+        // The union of the two physical fields is optional and no longer has a field ID.
+        assertThat(requested).isEqualTo(parseMessageType("message file { optional int64 value; }"));
+        MessageColumnIO columnIO = getColumnIO(fileSchema, requested);
+        assertThat(getDescriptors(columnIO).get(ImmutableList.of("value")))
+                .isSameAs(columnIO.getLeaves().getFirst().getColumnDescriptor());
+    }
 
     @Test
     void testMemoryTrackingWithEqualityDeletes(@TempDir Path tempDir)

@@ -110,12 +110,16 @@ public final class ParquetTypeUtils
 
     public static Map<List<String>, ColumnDescriptor> getDescriptors(MessageType fileSchema, MessageType requestedSchema)
     {
+        return getDescriptors(getColumnIO(fileSchema, requestedSchema));
+    }
+
+    public static Map<List<String>, ColumnDescriptor> getDescriptors(MessageColumnIO messageColumnIO)
+    {
         // io.trino.parquet.reader.MetadataReader.readFooter performs lower casing of all column names in fileSchema.
         // requestedSchema also contains lower cased columns because of being derived from fileSchema.
         // io.trino.parquet.ParquetTypeUtils.getParquetTypeByName takes care of case-insensitive matching if needed.
         // Therefore, we don't need to repeat case-insensitive matching here.
-        return getColumns(fileSchema, requestedSchema)
-                .stream()
+        return messageColumnIO.getLeaves().stream()
                 .collect(toImmutableMap(
                         columnIO -> Arrays.asList(columnIO.getFieldPath()),
                         PrimitiveColumnIO::getColumnDescriptor,
