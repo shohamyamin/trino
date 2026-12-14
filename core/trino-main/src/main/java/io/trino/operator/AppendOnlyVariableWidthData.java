@@ -94,12 +94,7 @@ public final class AppendOnlyVariableWidthData
             // record unused space as free bytes
             freeBytes += (openChunk.length - openChunkOffset);
 
-            // allocate enough space for 32 values of the current size, or 1.5x the current chunk size, whichever is larger
-            int newSize = Ints.saturatedCast(max(size * 32L, nextChunkSize(openChunk.length)));
-            // constrain to be between min and max chunk size
-            newSize = clamp(newSize, MIN_CHUNK_SIZE, MAX_CHUNK_SIZE);
-            // jumbo rows get a separate allocation
-            newSize = max(newSize, size);
+            int newSize = newChunkSize(openChunk.length, size);
             openChunk = new byte[newSize];
             chunks.add(openChunk);
             allocatedBytes += newSize;
@@ -114,6 +109,20 @@ public final class AppendOnlyVariableWidthData
                 openChunkOffset);
         openChunkOffset += size;
         return openChunk;
+    }
+
+    int additionalChunkSize(int size)
+    {
+        int length = chunks.isEmpty() ? 0 : chunks.getLast().length;
+        return length - openChunkOffset < size ? newChunkSize(length, size) : 0;
+    }
+
+    private static int newChunkSize(int previousSize, int size)
+    {
+        // Allocate enough space for 32 values of the current size or grow the previous chunk.
+        int newSize = Ints.saturatedCast(max(size * 32L, nextChunkSize(previousSize)));
+        // Jumbo rows get a separate allocation.
+        return max(clamp(newSize, MIN_CHUNK_SIZE, MAX_CHUNK_SIZE), size);
     }
 
     public byte[] getChunk(byte[] pointer, int pointerOffset)

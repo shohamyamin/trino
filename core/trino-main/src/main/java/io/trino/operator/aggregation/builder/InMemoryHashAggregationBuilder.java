@@ -20,6 +20,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.array.IntBigArray;
 import io.trino.operator.AggregationMetrics;
+import io.trino.operator.FactorizedGroupByHash;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHash;
 import io.trino.operator.MeasuredGroupByHashWork;
@@ -107,13 +108,18 @@ public class InMemoryHashAggregationBuilder
         this.groupByOutputTypes = ImmutableList.copyOf(groupByTypes);
         this.groupByChannels = Ints.toArray(groupByChannels);
 
-        this.groupByHash = createGroupByHash(
-                operatorContext.getSession(),
-                groupByTypes,
-                spillable,
-                expectedGroups,
-                hashStrategyCompiler,
-                updateMemory);
+        if (step == Step.FINAL && !spillable && unspillIntermediateChannelOffset.isEmpty() && FactorizedGroupByHash.supports(groupByTypes)) {
+            groupByHash = new FactorizedGroupByHash(groupByOutputTypes, expectedGroups, hashStrategyCompiler, updateMemory);
+        }
+        else {
+            groupByHash = createGroupByHash(
+                    operatorContext.getSession(),
+                    groupByTypes,
+                    spillable,
+                    expectedGroups,
+                    hashStrategyCompiler,
+                    updateMemory);
+        }
         this.partial = step.isOutputPartial();
         this.maxPartialMemory = maxPartialMemory.map(dataSize -> OptionalLong.of(dataSize.toBytes())).orElseGet(OptionalLong::empty);
         this.updateMemory = requireNonNull(updateMemory, "updateMemory is null");

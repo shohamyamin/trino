@@ -27,6 +27,9 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.operator.AppendOnlyVariableWidthData.getChunkOffset;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static java.lang.Math.addExact;
@@ -76,6 +79,7 @@ public final class FlatHash
 
     private long fixedRecordGroupsRetainedSize;
     private long temporaryRehashRetainedSize;
+    private boolean releaseRecords;
     private int capacity;
     private int mask;
     private int nextGroupId;
@@ -118,6 +122,7 @@ public final class FlatHash
         this.variableWidthOffset = other.variableWidthOffset;
         this.fixedValueOffset = other.fixedValueOffset;
         this.fixedRecordGroupsRetainedSize = other.fixedRecordGroupsRetainedSize;
+        this.releaseRecords = other.releaseRecords;
         this.capacity = other.capacity;
         this.mask = other.mask;
         this.nextGroupId = other.nextGroupId;
@@ -147,6 +152,25 @@ public final class FlatHash
         return nextGroupId;
     }
 
+    long estimatedSizeAfterInsert(int variableWidthSize)
+    {
+        // A retry after yielding may already have a temporary reservation for the new index.
+        long size = getEstimatedSize() - temporaryRehashRetainedSize;
+        if (nextGroupId + 1 >= maxFill) {
+            size += indexSize(computeNewCapacity(0)) - indexSize(capacity);
+        }
+        if (getFixedRecordOffset(nextGroupId) == 0) {
+            size += sizeOfByteArray(multiplyExact(RECORDS_PER_GROUP, fixedRecordSize));
+        }
+        if (variableWidthData != null) {
+            int chunkSize = variableWidthData.additionalChunkSize(variableWidthSize);
+            if (chunkSize > 0) {
+                size += sizeOfByteArray(chunkSize);
+            }
+        }
+        return size;
+    }
+
     public int getCapacity()
     {
         return capacity;
@@ -159,6 +183,13 @@ public final class FlatHash
      * the method to produce output in a sequential fashion.
      */
     public void startReleasingOutput()
+    {
+        releaseIndex();
+        releaseRecords = true;
+    }
+
+    // A shared dictionary still needs random access to records during output.
+    void releaseIndex()
     {
         checkState(!isReleasingOutput(), "already releasing output");
         control = null;
@@ -219,7 +250,7 @@ public final class FlatHash
                 blockBuilders);
 
         // Release memory from the previous fixed size records batch
-        if (isReleasingOutput() && recordOffset == 0 && recordGroupIndex > 0) {
+        if (releaseRecords && recordOffset == 0 && recordGroupIndex > 0) {
             byte[] releasedRecords = this.fixedSizeRecords[recordGroupIndex - 1];
             this.fixedSizeRecords[recordGroupIndex - 1] = null;
             if (releasedRecords == null) {
@@ -385,10 +416,15 @@ public final class FlatHash
         return true;
     }
 
+    private static long indexSize(int capacity)
+    {
+        return sizeOfByteArray(capacity + VECTOR_LENGTH) + sizeOfIntArray(capacity) + sizeOfObjectArray(recordGroupsRequiredForCapacity(capacity));
+    }
+
     private boolean tryRehash(int minimumRequiredCapacity)
     {
         int newCapacity = computeNewCapacity(minimumRequiredCapacity);
-        temporaryRehashRetainedSize = multiplyExact((long) newCapacity, Integer.BYTES + Byte.BYTES);
+        temporaryRehashRetainedSize = indexSize(newCapacity);
         if (!checkMemoryReservation.update()) {
             return false;
         }
