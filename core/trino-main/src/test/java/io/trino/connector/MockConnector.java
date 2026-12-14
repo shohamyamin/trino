@@ -109,6 +109,7 @@ import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.transaction.IsolationLevel;
 import io.trino.spi.type.Type;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -1148,8 +1149,9 @@ public class MockConnector
                     .collect(toImmutableList());
             Map<String, Integer> columnIndexes = getColumnIndexes(tableName);
             List<List<?>> records = data.apply(tableName).stream()
-                    .map(record -> {
-                        ImmutableList.Builder<Object> projectedRow = ImmutableList.builder();
+                    .<List<?>>map(record -> {
+                        // SQL nulls are valid in the projected record.
+                        List<Object> projectedRow = new ArrayList<>(projection.size());
                         for (MockConnectorColumnHandle column : projection) {
                             String columnName = column.name();
                             if (columnName.equals(DELETE_ROW_ID) || columnName.equals(UPDATE_ROW_ID) || columnName.equals(MERGE_ROW_ID)) {
@@ -1160,7 +1162,7 @@ public class MockConnector
                             requireNonNull(index, "index is null");
                             projectedRow.add(record.get(index));
                         }
-                        return projectedRow.build();
+                        return projectedRow;
                     })
                     .collect(toImmutableList());
             return new MockConnectorPageSource(new RecordPageSource(new InMemoryRecordSet(types, records), memoryContext), metrics.apply(tableName));

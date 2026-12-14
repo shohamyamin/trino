@@ -66,6 +66,7 @@ import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.FrameBoundType;
 import io.trino.sql.planner.plan.FrameExclusion;
 import io.trino.sql.planner.plan.GroupIdNode;
+import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.MergeProcessorNode;
@@ -434,6 +435,10 @@ class QueryPlanner
         PlanBuilder builder = planFrom(node);
 
         builder = filter(builder, analysis.getWhere(node), node);
+        if (node.getWhere().isPresent() && outerContext.isEmpty() && recursiveSubqueries.isEmpty() &&
+                builder.getRoot() instanceof FilterNode filter && filter.getSource() instanceof JoinNode) {
+            builder = builder.withNewRoot(new RankNeighborPlanner(analysis, plannerContext.getMetadata(), session, idAllocator, symbolAllocator).rewrite(node, filter));
+        }
         builder = aggregate(builder, node);
         builder = filter(builder, analysis.getHaving(node), node);
         builder = planWindowFunctions(node, builder, ImmutableList.copyOf(analysis.getWindowFunctions(node)));
