@@ -1036,6 +1036,9 @@ public class IcebergMetadata
         }
 
         Table icebergTable = catalog.loadTable(session, table.getSchemaTableName());
+        if (isEmptyDataScan(table, icebergTable)) {
+            return new ConnectorTableProperties(TupleDomain.none(), Optional.empty(), Optional.empty(), ImmutableList.of());
+        }
 
         // Extract identity partition fields that are present in all partition specs, for creating the discrete predicates.
         Set<Integer> partitionSourceIds = identityPartitionColumnsInAllSpecs(icebergTable);
@@ -1110,6 +1113,39 @@ public class IcebergMetadata
                 Optional.ofNullable(discretePredicates),
                 // todo support sorting properties
                 ImmutableList.of());
+    }
+
+    private boolean isEmptyDataScan(IcebergTableHandle table, Table icebergTable)
+    {
+        // Only advertise emptiness for ordinary, unconstrained reads. In particular, a handle
+        // returned by applyFilter must not trigger early pruning during predicate pushdown.
+        if (table.getTableType() != DATA ||
+                !table.getEnforcedPredicate().isAll() ||
+                !table.getUnenforcedPredicate().isAll() ||
+                !table.getConstraintColumns().isEmpty() ||
+                table.getLimit().isPresent() ||
+                table.getSpecId().isEmpty() ||
+                table.getTablePartitioning().isPresent() ||
+                table.getForAnalyze().orElse(true) ||
+                table.isRecordScannedFiles() ||
+                table.getMaxScannedFileSize().isPresent() ||
+                fromSnapshotForRefresh.isPresent()) {
+            return false;
+        }
+
+        Snapshot snapshot = icebergTable.snapshot(table.getSnapshotId().orElseThrow());
+        if (snapshot == null || snapshot.summary() == null || !"0".equals(snapshot.summary().get(TOTAL_DATA_FILES_PROP))) {
+            return false;
+        }
+        if (!isDataTable(table.getTableName()) || snapshot.summary().containsKey(DEPENDS_ON_TABLES)) {
+            return false;
+        }
+
+        // Use the handle's spec, as in validateScan. The summary is only a hint to avoid
+        // reading manifest lists for nonempty tables, not a guarantee about the data.
+        Schema schema = SchemaParser.fromJson(table.getPartitionSpecSchemaJson().orElse(table.getTableSchemaJson()));
+        PartitionSpec spec = PartitionSpecParser.fromJson(schema, table.getPartitionSpecJsons().get(table.getSpecId().orElseThrow()));
+        return spec.isUnpartitioned() && loadDataManifestsFromSnapshot(icebergTable, snapshot).isEmpty();
     }
 
     @Override

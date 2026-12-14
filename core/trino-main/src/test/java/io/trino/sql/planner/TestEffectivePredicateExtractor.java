@@ -468,6 +468,17 @@ public class TestEffectivePredicateExtractor
                 makeTableHandle(TupleDomain.none()),
                 ImmutableList.copyOf(assignments.keySet()),
                 assignments,
+                TupleDomain.all(),
+                Optional.empty(),
+                false,
+                Optional.empty());
+        assertThat(effectivePredicateExtractor.extract(SESSION, emptySymbolAllocator(), node)).isEqualTo(TRUE);
+
+        node = new TableScanNode(
+                newId(),
+                makeTableHandle(TupleDomain.none()),
+                ImmutableList.copyOf(assignments.keySet()),
+                assignments,
                 TupleDomain.none(),
                 Optional.empty(),
                 false,

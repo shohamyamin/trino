@@ -267,6 +267,7 @@ import io.trino.sql.planner.optimizations.MetadataQueryOptimizer;
 import io.trino.sql.planner.optimizations.OptimizerStats;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.optimizations.PredicatePushDown;
+import io.trino.sql.planner.optimizations.RemoveEmptyTableScans;
 import io.trino.sql.planner.optimizations.StatsRecordingPlanOptimizer;
 import io.trino.sql.planner.optimizations.TransformQuantifiedComparisonApplyToCorrelatedJoin;
 import io.trino.sql.planner.optimizations.UnaliasSymbolReferences;
@@ -908,6 +909,8 @@ public class PlanOptimizers
                         // Must run before AddExchanges
                         .add(new DetermineTableScanNodePartitioning(metadata, nodePartitioningManager, taskCountEstimator))
                         .build()));
+
+        builder.add(new StatsRecordingPlanOptimizer(optimizerStats, new RemoveEmptyTableScans(metadata)));
 
         if (!forceSingleNode) {
             builder.add(
