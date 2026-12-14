@@ -47,6 +47,7 @@ import static io.trino.SystemSessionProperties.getJoinMaxBroadcastTableSize;
 import static io.trino.SystemSessionProperties.getMinInputRowsPerTask;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.isColocatedJoinEnabled;
+import static io.trino.SystemSessionProperties.isUseExactPartitioning;
 import static io.trino.SystemSessionProperties.isUseTableScanNodePartitioning;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.sql.planner.plan.ChildReplacer.replaceChildren;
@@ -83,7 +84,10 @@ public class ColocateSmallJoins
     public PlanNode optimize(PlanNode plan, Context context)
     {
         Session session = context.session();
-        if (!isColocatedJoinEnabled(session) || !isUseTableScanNodePartitioning(session) || getRetryPolicy(session) != RetryPolicy.NONE) {
+        if (!isColocatedJoinEnabled(session) ||
+                !isUseTableScanNodePartitioning(session) ||
+                isUseExactPartitioning(session) ||
+                getRetryPolicy(session) != RetryPolicy.NONE) {
             return plan;
         }
 

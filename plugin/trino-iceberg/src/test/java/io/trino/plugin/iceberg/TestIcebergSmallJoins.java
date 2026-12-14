@@ -23,7 +23,7 @@ import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.TableScanNode;
-import io.trino.testing.StandaloneQueryRunner;
+import io.trino.testing.DistributedQueryRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -73,16 +73,19 @@ public class TestIcebergSmallJoins
 
     @Test
     public void testColocation(@TempDir Path directory)
+            throws Exception
     {
         Session session = testSessionBuilder()
                 .setCatalog("iceberg")
                 .setSchema("test")
-                .setSystemProperty("cost_estimation_worker_count", "2")
                 .setSystemProperty("force_single_node_output", "true")
                 .setSystemProperty("join_reordering_strategy", "NONE")
                 .setSystemProperty("join_distribution_type", "BROADCAST")
                 .build();
-        try (StandaloneQueryRunner runner = new StandaloneQueryRunner(session)) {
+        try (DistributedQueryRunner runner = DistributedQueryRunner.builder(session)
+                .setWorkerCount(2)
+                .addCoordinatorProperty("node-scheduler.include-coordinator", "false")
+                .build()) {
             runner.installPlugin(new TestingIcebergPlugin(directory));
             runner.createCatalog("iceberg", "iceberg");
             runner.execute("CREATE SCHEMA test");
@@ -103,24 +106,25 @@ public class TestIcebergSmallJoins
             assertThat(searchFrom(plan).whereIsInstanceOfAny(JoinNode.class).findAll())
                     .hasSize(2)
                     .allSatisfy(node -> assertThat(((JoinNode) node).getDistributionType()).contains(PARTITIONED));
-            assertThat(searchFrom(plan).whereIsInstanceOfAny(TableScanNode.class).findAll())
-                    .hasSize(3)
-                    .allSatisfy(node -> {
-                        TableScanNode scan = (TableScanNode) node;
-                        assertThat(scan.isUseConnectorNodePartitioning()).isTrue();
-                        IcebergTableHandle table = (IcebergTableHandle) scan.getTable().connectorHandle();
-                        assertThat(table.getTablePartitioning().orElseThrow().partitioningColumns()).isEmpty();
-                    });
+            assertThat(singleBucketScans(plan)).isEqualTo(3);
 
             Session partitioned = Session.builder(session).setSystemProperty("join_distribution_type", "PARTITIONED").build();
             var repartitioned = runner.executeWithPlan(partitioned, query);
             assertThat(remoteExchanges(repartitioned.queryPlan().orElseThrow().getRoot())).isOne();
             assertThat(repartitioned.result().getMaterializedRows()).containsExactlyInAnyOrderElementsOf(result.result().getMaterializedRows());
 
+            Session exact = Session.builder(partitioned).setSystemProperty("use_exact_partitioning", "true").build();
+            var exactResult = runner.executeWithPlan(exact, query);
+            PlanNode exactPlan = exactResult.queryPlan().orElseThrow().getRoot();
+            assertThat(remoteExchanges(exactPlan)).isGreaterThan(1);
+            assertThat(singleBucketScans(exactPlan)).isZero();
+            assertThat(exactResult.result().getMaterializedRows()).containsExactlyInAnyOrderElementsOf(result.result().getMaterializedRows());
+
             for (Session fallback : ImmutableList.of(
                     Session.builder(session).setSystemProperty("force_single_node_output", "false").build(),
                     Session.builder(session).setSystemProperty("colocated_join", "false").build(),
                     Session.builder(session).setSystemProperty("use_table_scan_node_partitioning", "false").build(),
+                    Session.builder(session).setSystemProperty("use_exact_partitioning", "true").build(),
                     Session.builder(session).setSystemProperty("cost_estimation_worker_count", "3").build(),
                     Session.builder(session).setSystemProperty("retry_policy", "QUERY").build(),
                     Session.builder(session).setSystemProperty("join_max_broadcast_table_size", "100B").build(),
@@ -133,6 +137,23 @@ public class TestIcebergSmallJoins
                 assertThat(control.result().getMaterializedRows()).containsExactlyInAnyOrderElementsOf(result.result().getMaterializedRows());
             }
             runner.execute("CREATE TABLE partitioned_edges WITH (partitioning = ARRAY['a']) AS SELECT * FROM edges");
+            // Only the first join can be colocated, and only when separated from the second by an exchange.
+            String mixedQuery =
+                    """
+                    SELECT x.a, y.b, z.b
+                    FROM edges x JOIN edges y ON x.b = y.a JOIN partitioned_edges z ON y.b = z.a
+                    WHERE x.a > 0
+                    """;
+            var mixed = runner.executeWithPlan(partitioned, mixedQuery);
+            PlanNode mixedPlan = mixed.queryPlan().orElseThrow().getRoot();
+            assertThat(remoteExchanges(mixedPlan)).isGreaterThan(1);
+            assertThat(singleBucketScans(mixedPlan)).isEqualTo(2);
+            assertThat(mixed.result().getMaterializedRows()).containsExactlyInAnyOrderElementsOf(result.result().getMaterializedRows());
+
+            var mixedBroadcast = runner.executeWithPlan(session, mixedQuery);
+            assertThat(singleBucketScans(mixedBroadcast.queryPlan().orElseThrow().getRoot())).isZero();
+            assertThat(mixedBroadcast.result().getMaterializedRows()).containsExactlyInAnyOrderElementsOf(result.result().getMaterializedRows());
+
             for (String unsupported : ImmutableList.of(
                     "SELECT x.a, y.b FROM edges x LEFT JOIN edges y ON x.b = y.a",
                     "SELECT x.a, y.b FROM edges x JOIN edges y ON x.b < y.a",
@@ -154,5 +175,14 @@ public class TestIcebergSmallJoins
     private static int remoteExchanges(PlanNode root)
     {
         return searchFrom(root).where(node -> node instanceof ExchangeNode exchange && exchange.getScope() == REMOTE).count();
+    }
+
+    private static int singleBucketScans(PlanNode root)
+    {
+        return searchFrom(root)
+                .where(node -> node instanceof TableScanNode scan &&
+                        scan.isUseConnectorNodePartitioning() &&
+                        ((IcebergTableHandle) scan.getTable().connectorHandle()).getTablePartitioning().orElseThrow().partitioningColumns().isEmpty())
+                .count();
     }
 }
