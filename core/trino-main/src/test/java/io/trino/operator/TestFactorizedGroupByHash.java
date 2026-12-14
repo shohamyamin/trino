@@ -18,10 +18,13 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.aggregation.AggregatorFactory;
+import io.trino.operator.aggregation.GroupedAggregator;
+import io.trino.operator.aggregation.TestingAggregationFunction;
 import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
@@ -38,15 +41,20 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createIntsBlock;
+import static io.trino.block.BlockAssertions.createLongDecimalsBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.operator.UpdateMemory.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
+import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -110,11 +118,7 @@ class TestFactorizedGroupByHash
         GroupByHash expected = generic(TYPES);
         Page first = repeatedTuple(4096);
         assertThat(ids(actual, first)).isEqualTo(ids(expected, first));
-        int size = 32768;
-        Page distinct = new Page(
-                createIntsBlock(IntStream.range(0, size).boxed().toList()),
-                RunLengthEncodedBlock.create(createIntsBlock(1), size),
-                RunLengthEncodedBlock.create(createStringsBlock("a".repeat(512)), size));
+        Page distinct = distinctTuples(32768);
         Work<int[]> work = actual.getGroupIds(distinct);
         long beforeRehash = actual.getEstimatedSize();
         assertThat(work.process()).isFalse();
@@ -181,10 +185,74 @@ class TestFactorizedGroupByHash
         }
     }
 
-    private static InMemoryHashAggregationBuilder createBuilder(OperatorContext context, AggregatorFactory count, boolean spillable)
+    @Test
+    void testFinalDecimalSumAcrossFallback()
+    {
+        TestingAggregationFunction sum = new TestingFunctionResolution().getAggregateFunction("sum", fromTypes(createDecimalType(28, 2)));
+        Block states = partialSums(sum);
+        AggregatorFactory finalSum = sum.createAggregatorFactory(FINAL, ImmutableList.of(3), OptionalInt.empty());
+        try (var executor = newSingleThreadScheduledExecutor(daemonThreadsNamed("test-final-sum-%s"))) {
+            OperatorContext context = TestingOperatorContext.create(executor);
+            InMemoryHashAggregationBuilder actual = createBuilder(context, finalSum, false);
+            InMemoryHashAggregationBuilder expected = createBuilder(context, finalSum, true);
+            Page mixed = new Page(
+                    createIntsBlock(7, 7, 7, 7, 7, 7),
+                    createIntsBlock(null, null, null, 0, 0, null),
+                    DictionaryBlock.create(6, createStringsBlock("first description", "second description", null), new int[] {0, 1, 2, 2, 1, 0}),
+                    DictionaryBlock.create(6, states, new int[] {0, 1, 2, 3, 0, 1}));
+            int size = 32768;
+            Page reused = repeatedTuple(size).appendColumn(DictionaryBlock.create(size, states, IntStream.range(0, size).map(i -> i % 4).toArray()));
+            Page distinct = distinctTuples(size).appendColumn(DictionaryBlock.create(size, states, IntStream.range(0, size).map(i -> (i + 1) % 4).toArray()));
+            // Revisit both packed and fallback groups after the dictionary freezes.
+            for (Page page : ImmutableList.of(
+                    mixed.getRegion(0, 3),
+                    reused,
+                    distinct.getRegion(0, 8191),
+                    distinct.getRegion(8191, size - 8191),
+                    mixed.getRegion(3, 3),
+                    reused.getRegion(1, 1024),
+                    distinct.getRegion(size - 1024, 1024))) {
+                assertThat(actual.processPage(page).process()).isTrue();
+                assertThat(expected.processPage(page).process()).isTrue();
+            }
+            assertThat(actual.getGroupCount()).isEqualTo(2 * size + 5);
+
+            long beforeOutput = actual.getSizeInMemory();
+            var pages = actual.buildResult().iterator();
+            var expectedPages = expected.buildResult().iterator();
+            long retained = actual.getSizeInMemory();
+            assertThat(retained).isLessThan(beforeOutput);
+            int releases = 0;
+            while (expectedPages.hasNext()) {
+                assertPageEquals(expected.buildTypes(), pages.next(), expectedPages.next());
+                long remaining = actual.getSizeInMemory();
+                assertThat(remaining).isLessThanOrEqualTo(retained);
+                if (remaining < retained) {
+                    releases++;
+                }
+                retained = remaining;
+            }
+            assertThat(pages.hasNext()).isFalse();
+            assertThat(releases).isGreaterThan(1);
+        }
+    }
+
+    private static Block partialSums(TestingAggregationFunction sum)
+    {
+        GroupedAggregator partial = sum.createAggregatorFactory(PARTIAL, ImmutableList.of(0), OptionalInt.empty())
+                .createGroupedAggregator(new AggregationMetrics());
+        partial.processPage(4, new int[] {0, 1, 2, 3, 0, 1}, new Page(createLongDecimalsBlock("12.75", "-2.50", null, "98765432109876543210.10", "-2.50", null)));
+        BlockBuilder states = partial.getType().createBlockBuilder(null, 4);
+        for (int group = 0; group < 4; group++) {
+            partial.evaluate(group, states);
+        }
+        return states.build();
+    }
+
+    private static InMemoryHashAggregationBuilder createBuilder(OperatorContext context, AggregatorFactory aggregation, boolean spillable)
     {
         return new InMemoryHashAggregationBuilder(
-                ImmutableList.of(count),
+                ImmutableList.of(aggregation),
                 FINAL,
                 1,
                 TYPES,
@@ -203,6 +271,14 @@ class TestFactorizedGroupByHash
                 RunLengthEncodedBlock.create(createIntsBlock(7), size),
                 createIntsBlock(IntStream.range(0, size).boxed().toList()),
                 RunLengthEncodedBlock.create(createStringsBlock("long enough to require variable width storage"), size));
+    }
+
+    private static Page distinctTuples(int size)
+    {
+        return new Page(
+                createIntsBlock(IntStream.range(0, size).boxed().toList()),
+                RunLengthEncodedBlock.create(createIntsBlock(1), size),
+                DictionaryBlock.create(size, createStringsBlock("a".repeat(512), "b".repeat(768)), IntStream.range(0, size).map(i -> i % 2).toArray()));
     }
 
     private static GroupByHash generic(List<Type> types)
