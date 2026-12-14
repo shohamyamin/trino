@@ -26,6 +26,7 @@ import io.trino.plugin.tpch.TpchColumnHandle;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.type.BigintType;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.planner.NodeAndMappings;
 import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
@@ -34,9 +35,11 @@ import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.assertions.PlanAssert;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
+import io.trino.sql.planner.plan.ApplyNode;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
 
@@ -59,10 +62,86 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestUnaliasSymbolReferences
         extends BasePlanTest
 {
+    @Test
+    public void testReallocateNestedAliases()
+    {
+        PlanBuilder p = new PlanBuilder(new PlanNodeIdAllocator(), getPlanTester().getPlannerContext(), TEST_SESSION);
+        Symbol input = p.symbol("input");
+        Symbol a = p.symbol("a");
+        Symbol b = p.symbol("b");
+        Symbol c = p.symbol("c");
+        PlanNode plan = p.project(
+                Assignments.of(b, b.toSymbolReference(), c, a.toSymbolReference()),
+                p.filter(TRUE, p.project(
+                        Assignments.of(a, input.toSymbolReference(), b, input.toSymbolReference()),
+                        p.values(input))));
+
+        NodeAndMappings result = new UnaliasSymbolReferences().reallocateSymbols(plan, ImmutableList.of(c, b, input, a, c), new SymbolAllocator(p.getSymbols()));
+        Symbol mapped = new Symbol(BIGINT, "input_0");
+        assertThat(result.getFields()).containsExactly(mapped, mapped, mapped, mapped, mapped);
+        assertThat(result.getNode().getOutputSymbols()).containsExactly(mapped);
+    }
+
+    @Test
+    public void testReallocateAmbiguousAssignment()
+    {
+        PlanBuilder p = new PlanBuilder(new PlanNodeIdAllocator(), getPlanTester().getPlannerContext(), TEST_SESSION);
+        Symbol x = p.symbol("x");
+        Symbol y = p.symbol("y");
+        Symbol a = p.symbol("a");
+        Symbol b = p.symbol("b");
+        Symbol first = p.symbol("first");
+        Symbol second = p.symbol("second");
+        PlanNode plan = p.project(
+                Assignments.builder()
+                        .put(a, y.toSymbolReference())
+                        .put(first, b.toSymbolReference())
+                        .put(second, a.toSymbolReference())
+                        .build(),
+                p.project(
+                        Assignments.builder()
+                                .put(a, x.toSymbolReference())
+                                .put(b, x.toSymbolReference())
+                                .putIdentity(y)
+                                .build(),
+                        p.values(x, y)));
+
+        NodeAndMappings result = new UnaliasSymbolReferences().reallocateSymbols(plan, ImmutableList.of(a, first, second, b, x, y), new SymbolAllocator(p.getSymbols()));
+        Symbol mappedA = new Symbol(BIGINT, "a_4");
+        Symbol mappedFirst = new Symbol(BIGINT, "first_5");
+        assertThat(result.getFields()).containsExactly(mappedA, mappedFirst, mappedFirst, b, x, y);
+        assertThat(((ProjectNode) result.getNode()).getAssignments()).isEqualTo(Assignments.of(
+                mappedA, new Symbol(BIGINT, "y_1").toSymbolReference(),
+                mappedFirst, new Symbol(BIGINT, "x_0").toSymbolReference()));
+    }
+
+    @Test
+    public void testReallocateCorrelationAliases()
+    {
+        PlanBuilder p = new PlanBuilder(new PlanNodeIdAllocator(), getPlanTester().getPlannerContext(), TEST_SESSION);
+        Symbol input = p.symbol("input");
+        Symbol alias = p.symbol("alias");
+        Symbol mapped = new Symbol(BIGINT, "input_0");
+        PlanNode plan = p.apply(
+                ImmutableMap.of(),
+                ImmutableList.of(input),
+                p.values(input),
+                p.project(
+                        Assignments.of(input, alias.toSymbolReference(), mapped, alias.toSymbolReference()),
+                        p.project(Assignments.of(alias, input.toSymbolReference()), p.values())));
+
+        NodeAndMappings result = new UnaliasSymbolReferences().reallocateSymbols(plan, ImmutableList.of(input, alias), new SymbolAllocator(p.getSymbols()));
+        ApplyNode apply = (ApplyNode) result.getNode();
+        assertThat(apply.getCorrelation()).containsExactly(mapped);
+        assertThat(apply.getSubquery().getOutputSymbols()).containsExactly(mapped);
+        assertThat(result.getFields()).containsExactly(mapped, mapped);
+    }
+
     @Test
     public void testDynamicFilterIdUnAliased()
     {

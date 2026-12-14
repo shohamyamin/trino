@@ -13,11 +13,13 @@
  */
 package io.trino.sql.planner.optimizations;
 
+import com.google.common.collect.HashMultiset;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
+import com.google.common.collect.Multiset;
 import com.google.common.collect.Sets;
 import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.spi.connector.ColumnHandle;
@@ -86,7 +88,9 @@ import io.trino.sql.planner.plan.UnionNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowNode;
+import jakarta.annotation.Nullable;
 
+import java.util.AbstractMap;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -97,7 +101,6 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -111,6 +114,7 @@ import static io.trino.sql.planner.optimizations.SymbolMapper.symbolMapper;
 import static io.trino.sql.planner.optimizations.SymbolMapper.symbolReallocator;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.SimplePlanRewriter.rewriteWith;
+import static java.util.Collections.unmodifiableMap;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -132,7 +136,7 @@ public class UnaliasSymbolReferences
     {
         requireNonNull(plan, "plan is null");
 
-        Visitor visitor = new Visitor(SymbolMapper::symbolMapper);
+        Visitor visitor = new Visitor(Optional.empty());
         PlanAndMappings result = plan.accept(visitor, UnaliasContext.empty());
         return updateDynamicFilterIds(result.getRoot(), visitor.getDynamicFilterIdMap());
     }
@@ -149,7 +153,7 @@ public class UnaliasSymbolReferences
         requireNonNull(fields, "fields is null");
         requireNonNull(symbolAllocator, "symbolAllocator is null");
 
-        Visitor visitor = new Visitor(mapping -> symbolReallocator(mapping, symbolAllocator));
+        Visitor visitor = new Visitor(Optional.of(symbolAllocator));
         PlanAndMappings result = plan.accept(visitor, UnaliasContext.empty());
         return new NodeAndMappings(updateDynamicFilterIds(result.getRoot(), visitor.getDynamicFilterIdMap()), symbolMapper(result.getMappings()).map(fields));
     }
@@ -165,17 +169,28 @@ public class UnaliasSymbolReferences
     private static class Visitor
             extends PlanVisitor<PlanAndMappings, UnaliasContext>
     {
-        private final Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider;
+        private final Optional<SymbolAllocator> symbolAllocator;
         private final Map<DynamicFilterId, DynamicFilterId> dynamicFilterIdMap = new HashMap<>();
 
-        public Visitor(Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider)
+        public Visitor(Optional<SymbolAllocator> symbolAllocator)
         {
-            this.mapperProvider = requireNonNull(mapperProvider, "mapperProvider is null");
+            this.symbolAllocator = requireNonNull(symbolAllocator, "symbolAllocator is null");
+        }
+
+        private Map<Symbol, Symbol> newMappings(Map<Symbol, Symbol> initial)
+        {
+            if (symbolAllocator.isPresent()) {
+                return new OwnedMappings(initial);
+            }
+            return new HashMap<>(initial);
         }
 
         private SymbolMapper symbolMapper(Map<Symbol, Symbol> mappings)
         {
-            return mapperProvider.apply(mappings);
+            if (symbolAllocator.isPresent()) {
+                return symbolReallocator(mappings, symbolAllocator.orElseThrow());
+            }
+            return SymbolMapper.symbolMapper(mappings);
         }
 
         public Map<DynamicFilterId, DynamicFilterId> getDynamicFilterIdMap()
@@ -193,7 +208,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitAggregation(AggregationNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             AggregationNode rewrittenAggregation = mapper.map(node, rewrittenSource.getRoot());
@@ -205,7 +220,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitGroupId(GroupIdNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             GroupIdNode rewrittenGroupId = mapper.map(node, rewrittenSource.getRoot());
@@ -217,7 +232,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitExplainAnalyze(ExplainAnalyzeNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             Symbol newOutputSymbol = mapper.map(node.getOutputSymbol());
@@ -232,7 +247,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitMarkDistinct(MarkDistinctNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             Symbol newMarkerSymbol = mapper.map(node.getMarkerSymbol());
@@ -251,7 +266,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitUnnest(UnnestNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             List<Symbol> newReplicateSymbols = mapper.mapAndDistinct(node.getReplicateSymbols());
@@ -278,7 +293,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitWindow(WindowNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             WindowNode rewrittenWindow = mapper.map(node, rewrittenSource.getRoot());
@@ -290,7 +305,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitPatternRecognition(PatternRecognitionNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             PatternRecognitionNode rewrittenPatternRecognition = mapper.map(node, rewrittenSource.getRoot());
@@ -301,7 +316,7 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitTableFunction(TableFunctionNode node, UnaliasContext context)
         {
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper mapper = symbolMapper(mapping);
 
             List<Symbol> newProperOutputs = mapper.map(node.getProperOutputs());
@@ -350,7 +365,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitTableFunctionProcessor(TableFunctionProcessorNode node, UnaliasContext context)
         {
             if (node.getSource().isEmpty()) {
-                Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+                Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
                 SymbolMapper mapper = symbolMapper(mapping);
                 return new PlanAndMappings(
                         new TableFunctionProcessorNode(
@@ -370,7 +385,7 @@ public class UnaliasSymbolReferences
             }
 
             PlanAndMappings rewrittenSource = node.getSource().orElseThrow().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             TableFunctionProcessorNode rewrittenTableFunctionProcessor = mapper.map(node, rewrittenSource.getRoot());
@@ -381,7 +396,7 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitTableScan(TableScanNode node, UnaliasContext context)
         {
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper mapper = symbolMapper(mapping);
 
             List<Symbol> newOutputs = mapper.map(node.getOutputSymbols());
@@ -473,8 +488,7 @@ public class UnaliasSymbolReferences
                 }
             }
 
-            Map<Symbol, Symbol> outputMapping = new HashMap<>();
-            outputMapping.putAll(mapping);
+            Map<Symbol, Symbol> outputMapping = newMappings(mapping);
             outputMapping.putAll(newMapping);
 
             mapper = symbolMapper(outputMapping);
@@ -517,7 +531,7 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitRemoteSource(RemoteSourceNode node, UnaliasContext context)
         {
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper mapper = symbolMapper(mapping);
 
             List<Symbol> newOutputs = mapper.mapAndDistinct(node.getOutputSymbols());
@@ -548,7 +562,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitLimit(LimitNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             LimitNode rewrittenLimit = mapper.map(node, rewrittenSource.getRoot());
@@ -560,7 +574,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitDistinctLimit(DistinctLimitNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             DistinctLimitNode rewrittenDistinctLimit = mapper.map(node, rewrittenSource.getRoot());
@@ -581,7 +595,7 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitValues(ValuesNode node, UnaliasContext context)
         {
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper mapper = symbolMapper(mapping);
 
             // nothing to map: no output symbols and no expressions
@@ -647,7 +661,7 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitTableDelete(TableDeleteNode node, UnaliasContext context)
         {
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper mapper = symbolMapper(mapping);
 
             Symbol newOutput = mapper.map(node.getOutput());
@@ -660,7 +674,7 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitTableUpdate(TableUpdateNode node, UnaliasContext context)
         {
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper mapper = symbolMapper(mapping);
 
             Symbol newOutput = mapper.map(node.getOutput());
@@ -674,7 +688,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitTableExecute(TableExecuteNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             TableExecuteNode rewrittenTableExecute = mapper.map(node, rewrittenSource.getRoot());
@@ -685,7 +699,7 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitSimpleTableExecuteNode(SimpleTableExecuteNode node, UnaliasContext context)
         {
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper mapper = symbolMapper(mapping);
 
             return new PlanAndMappings(
@@ -700,7 +714,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitMergeWriter(MergeWriterNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             MergeWriterNode rewrittenMerge = mapper.map(node, rewrittenSource.getRoot());
@@ -712,7 +726,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitMergeProcessor(MergeProcessorNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             MergeProcessorNode mergeProcessorNode = mapper.map(node, rewrittenSource.getRoot());
@@ -724,7 +738,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitStatisticsWriterNode(StatisticsWriterNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             StatisticsWriterNode rewrittenStatisticsWriter = mapper.map(node, rewrittenSource.getRoot());
@@ -736,7 +750,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitTableWriter(TableWriterNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             TableWriterNode rewrittenTableWriter = mapper.map(node, rewrittenSource.getRoot());
@@ -748,7 +762,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitTableFinish(TableFinishNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             TableFinishNode rewrittenTableFinish = mapper.map(node, rewrittenSource.getRoot());
@@ -760,7 +774,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitRowNumber(RowNumberNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             RowNumberNode rewrittenRowNumber = mapper.map(node, rewrittenSource.getRoot());
@@ -772,7 +786,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitTopNRanking(TopNRankingNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             TopNRankingNode rewrittenTopNRanking = mapper.map(node, rewrittenSource.getRoot());
@@ -784,7 +798,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitTopN(TopNNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             TopNNode rewrittenTopN = mapper.map(node, rewrittenSource.getRoot());
@@ -796,7 +810,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitSort(SortNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             OrderingScheme newOrderingScheme = mapper.map(node.getOrderingScheme());
@@ -810,7 +824,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitFilter(FilterNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             Expression newPredicate = mapper.map(node.getPredicate());
@@ -839,19 +853,8 @@ public class UnaliasSymbolReferences
             // Note: the issue of ambiguous symbols does not apply to symbols involved in context (correlation) mapping.
             // Those symbols are supposed to represent constant semantics throughout the plan.
 
-            Assignments assignments = node.getAssignments();
-            Set<Symbol> newlyAssignedSymbols = assignments.filter(output -> !assignments.isIdentity(output)).outputs();
-            Set<Symbol> symbolsInSourceMapping = ImmutableSet.<Symbol>builder()
-                    .addAll(rewrittenSource.getMappings().keySet())
-                    .addAll(rewrittenSource.getMappings().values())
-                    .build();
-            Set<Symbol> symbolsInCorrelationMapping = ImmutableSet.<Symbol>builder()
-                    .addAll(context.getCorrelationMapping().keySet())
-                    .addAll(context.getCorrelationMapping().values())
-                    .build();
-            boolean ambiguousSymbolsPresent = !Sets.intersection(newlyAssignedSymbols, Sets.difference(symbolsInSourceMapping, symbolsInCorrelationMapping)).isEmpty();
-
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            boolean ambiguousSymbolsPresent = rewrittenSource.hasAmbiguousSymbols(node.getAssignments(), context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             // canonicalize ProjectNode assignments
@@ -870,8 +873,14 @@ public class UnaliasSymbolReferences
             // derive new mappings for ProjectNode output symbols
             Map<Symbol, Symbol> newMapping = mappingFromAssignments(deduplicateAssignments, ambiguousSymbolsPresent);
 
-            Map<Symbol, Symbol> outputMapping = new HashMap<>();
-            outputMapping.putAll(ambiguousSymbolsPresent ? context.getCorrelationMapping() : mapping);
+            // The mapper holds a live reference to the source mapping. Install aliases only after rewriting all expressions.
+            Map<Symbol, Symbol> outputMapping = mapping;
+            if (ambiguousSymbolsPresent) {
+                outputMapping = newMappings(context.getCorrelationMapping());
+            }
+            else if (!(mapping instanceof OwnedMappings)) {
+                outputMapping = new HashMap<>(mapping);
+            }
             outputMapping.putAll(newMapping);
 
             mapper = symbolMapper(outputMapping);
@@ -923,7 +932,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitOutput(OutputNode node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             List<Symbol> newOutputs = mapper.map(node.getOutputSymbols());
@@ -947,7 +956,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings visitAssignUniqueId(AssignUniqueId node, UnaliasContext context)
         {
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
-            Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> mapping = rewrittenSource.takeMappings();
             SymbolMapper mapper = symbolMapper(mapping);
 
             Symbol newUnique = mapper.map(node.getIdColumn());
@@ -986,8 +995,7 @@ public class UnaliasSymbolReferences
             PlanAndMappings rewrittenSubquery = node.getSubquery().accept(this, new UnaliasContext(mappingForSubquery));
 
             // unify mappings from Input and Subquery to rewrite Subquery assignments
-            Map<Symbol, Symbol> resultMapping = new HashMap<>();
-            resultMapping.putAll(rewrittenInput.getMappings());
+            Map<Symbol, Symbol> resultMapping = newMappings(rewrittenInput.getMappings());
             resultMapping.putAll(rewrittenSubquery.getMappings());
             mapper = symbolMapper(resultMapping);
 
@@ -1044,8 +1052,7 @@ public class UnaliasSymbolReferences
             PlanAndMappings rewrittenSubquery = node.getSubquery().accept(this, new UnaliasContext(mappingForSubquery));
 
             // unify mappings from Input and Subquery
-            Map<Symbol, Symbol> resultMapping = new HashMap<>();
-            resultMapping.putAll(rewrittenInput.getMappings());
+            Map<Symbol, Symbol> resultMapping = newMappings(rewrittenInput.getMappings());
             resultMapping.putAll(rewrittenSubquery.getMappings());
 
             // rewrite filter with unified mapping
@@ -1104,8 +1111,7 @@ public class UnaliasSymbolReferences
                         .forEach(clause -> newMapping.put(clause.getRight(), clause.getLeft()));
             }
 
-            Map<Symbol, Symbol> outputMapping = new HashMap<>();
-            outputMapping.putAll(unifiedMapping);
+            Map<Symbol, Symbol> outputMapping = newMappings(unifiedMapping);
             outputMapping.putAll(newMapping);
 
             mapper = symbolMapper(outputMapping);
@@ -1142,8 +1148,7 @@ public class UnaliasSymbolReferences
             PlanAndMappings rewrittenSource = node.getSource().accept(this, context);
             PlanAndMappings rewrittenFilteringSource = node.getFilteringSource().accept(this, context);
 
-            Map<Symbol, Symbol> outputMapping = new HashMap<>();
-            outputMapping.putAll(rewrittenSource.getMappings());
+            Map<Symbol, Symbol> outputMapping = newMappings(rewrittenSource.getMappings());
             outputMapping.putAll(rewrittenFilteringSource.getMappings());
 
             SymbolMapper mapper = symbolMapper(outputMapping);
@@ -1172,8 +1177,7 @@ public class UnaliasSymbolReferences
             PlanAndMappings rewrittenLeft = node.getLeft().accept(this, context);
             PlanAndMappings rewrittenRight = node.getRight().accept(this, context);
 
-            Map<Symbol, Symbol> outputMapping = new HashMap<>();
-            outputMapping.putAll(rewrittenLeft.getMappings());
+            Map<Symbol, Symbol> outputMapping = newMappings(rewrittenLeft.getMappings());
             outputMapping.putAll(rewrittenRight.getMappings());
 
             SymbolMapper mapper = symbolMapper(outputMapping);
@@ -1195,8 +1199,7 @@ public class UnaliasSymbolReferences
             PlanAndMappings rewrittenProbe = node.getProbeSource().accept(this, context);
             PlanAndMappings rewrittenIndex = node.getIndexSource().accept(this, context);
 
-            Map<Symbol, Symbol> outputMapping = new HashMap<>();
-            outputMapping.putAll(rewrittenProbe.getMappings());
+            Map<Symbol, Symbol> outputMapping = newMappings(rewrittenProbe.getMappings());
             outputMapping.putAll(rewrittenIndex.getMappings());
 
             SymbolMapper mapper = symbolMapper(outputMapping);
@@ -1216,7 +1219,7 @@ public class UnaliasSymbolReferences
         @Override
         public PlanAndMappings visitIndexSource(IndexSourceNode node, UnaliasContext context)
         {
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper mapper = symbolMapper(mapping);
 
             Set<Symbol> newLookupSymbols = node.getLookupSymbols().stream()
@@ -1244,7 +1247,7 @@ public class UnaliasSymbolReferences
                     .map(source -> symbolMapper(new HashMap<>(source.getMappings())))
                     .collect(toImmutableList());
 
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper outputMapper = symbolMapper(mapping);
 
             ListMultimap<Symbol, Symbol> newOutputToInputs = rewriteOutputToInputsMap(node.getSymbolMapping(), outputMapper, inputMappers);
@@ -1272,7 +1275,7 @@ public class UnaliasSymbolReferences
                     .map(source -> symbolMapper(new HashMap<>(source.getMappings())))
                     .collect(toImmutableList());
 
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper outputMapper = symbolMapper(mapping);
 
             ListMultimap<Symbol, Symbol> newOutputToInputs = rewriteOutputToInputsMap(node.getSymbolMapping(), outputMapper, inputMappers);
@@ -1301,7 +1304,7 @@ public class UnaliasSymbolReferences
                     .map(source -> symbolMapper(new HashMap<>(source.getMappings())))
                     .collect(toImmutableList());
 
-            Map<Symbol, Symbol> mapping = new HashMap<>(context.getCorrelationMapping());
+            Map<Symbol, Symbol> mapping = newMappings(context.getCorrelationMapping());
             SymbolMapper outputMapper = symbolMapper(mapping);
 
             ListMultimap<Symbol, Symbol> newOutputToInputs = rewriteOutputToInputsMap(node.getSymbolMapping(), outputMapper, inputMappers);
@@ -1361,6 +1364,62 @@ public class UnaliasSymbolReferences
         }
     }
 
+    // Only used during symbol reallocation. A unary parent can take ownership of its child's
+    // mappings. Multiple inputs and correlation scopes always start with a fresh map.
+    private static final class OwnedMappings
+            extends AbstractMap<Symbol, Symbol>
+    {
+        private final Map<Symbol, Symbol> mappings;
+        @Nullable
+        private Multiset<Symbol> valueCounts;
+
+        public OwnedMappings(Map<Symbol, Symbol> initial)
+        {
+            mappings = new HashMap<>(initial);
+        }
+
+        @Override
+        public boolean containsKey(Object key)
+        {
+            return mappings.containsKey(key);
+        }
+
+        @Override
+        public boolean containsValue(Object value)
+        {
+            if (valueCounts == null) {
+                valueCounts = HashMultiset.create(mappings.values());
+            }
+            return valueCounts.contains(value);
+        }
+
+        @Override
+        public Symbol get(Object key)
+        {
+            return mappings.get(key);
+        }
+
+        @Override
+        public Symbol put(Symbol key, Symbol value)
+        {
+            Symbol previous = mappings.put(key, value);
+            if (valueCounts != null && !value.equals(previous)) {
+                if (previous != null) {
+                    valueCounts.remove(previous);
+                }
+                valueCounts.add(value);
+            }
+            return previous;
+        }
+
+        @Override
+        public Set<Entry<Symbol, Symbol>> entrySet()
+        {
+            // Keep all mutations going through put, including AbstractMap.putAll.
+            return unmodifiableMap(mappings).entrySet();
+        }
+    }
+
     private static class PlanAndMappings
     {
         private final PlanNode root;
@@ -1369,7 +1428,7 @@ public class UnaliasSymbolReferences
         public PlanAndMappings(PlanNode root, Map<Symbol, Symbol> mappings)
         {
             this.root = requireNonNull(root, "root is null");
-            this.mappings = ImmutableMap.copyOf(requireNonNull(mappings, "mappings is null"));
+            this.mappings = mappings instanceof OwnedMappings ? mappings : ImmutableMap.copyOf(mappings);
         }
 
         public PlanNode getRoot()
@@ -1380,6 +1439,36 @@ public class UnaliasSymbolReferences
         public Map<Symbol, Symbol> getMappings()
         {
             return mappings;
+        }
+
+        public Map<Symbol, Symbol> takeMappings()
+        {
+            return mappings instanceof OwnedMappings ? mappings : new HashMap<>(mappings);
+        }
+
+        public boolean hasAmbiguousSymbols(Assignments assignments, Map<Symbol, Symbol> correlationMapping)
+        {
+            if (mappings instanceof OwnedMappings) {
+                for (Symbol output : assignments.assignments().keySet()) {
+                    if (!assignments.isIdentity(output) &&
+                            (mappings.containsKey(output) || mappings.containsValue(output)) &&
+                            !correlationMapping.containsKey(output) && !correlationMapping.containsValue(output)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            Set<Symbol> newlyAssignedSymbols = assignments.filter(output -> !assignments.isIdentity(output)).outputs();
+            Set<Symbol> symbolsInSourceMapping = ImmutableSet.<Symbol>builder()
+                    .addAll(mappings.keySet())
+                    .addAll(mappings.values())
+                    .build();
+            Set<Symbol> symbolsInCorrelationMapping = ImmutableSet.<Symbol>builder()
+                    .addAll(correlationMapping.keySet())
+                    .addAll(correlationMapping.values())
+                    .build();
+            return !Sets.intersection(newlyAssignedSymbols, Sets.difference(symbolsInSourceMapping, symbolsInCorrelationMapping)).isEmpty();
         }
     }
 

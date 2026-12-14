@@ -108,6 +108,21 @@ public class TestRecursiveCte
     }
 
     @Test
+    public void testRepeatedRecursiveFields()
+    {
+        assertThat(assertions.query(
+                """
+                WITH RECURSIVE t(n, previous, oldest) AS (
+                    SELECT x, x, x FROM (VALUES 1) AS v(x)
+                    UNION ALL
+                    SELECT n + 1, n, previous FROM t WHERE n < 4
+                )
+                SELECT oldest, n, previous, oldest FROM t
+                """))
+                .matches("VALUES (1, 1, 1, 1), (1, 2, 1, 1), (1, 3, 2, 1), (2, 4, 3, 2)");
+    }
+
+    @Test
     public void testUnionDistinct()
     {
         assertThat(assertions.query("WITH RECURSIVE t(n) AS (" +
