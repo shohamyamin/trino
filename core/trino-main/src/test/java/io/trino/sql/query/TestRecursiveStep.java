@@ -96,6 +96,8 @@ public class TestRecursiveStep
                 .withGetTableStatistics(table -> switch (table.getTableName()) {
                     case "unknown" -> TableStatistics.empty();
                     case "wide" -> new TableStatistics(Estimate.of(20_002), ImmutableMap.of());
+                    case "at_capacity" -> new TableStatistics(Estimate.of(805_306_368), ImmutableMap.of());
+                    case "over_capacity" -> new TableStatistics(Estimate.of(805_306_369), ImmutableMap.of());
                     default -> new TableStatistics(Estimate.of(6), ImmutableMap.of());
                 })
                 .withData(table -> switch (table.getTableName()) {
@@ -171,6 +173,20 @@ public class TestRecursiveStep
     {
         String query = QUERY.replace("nodes", "wide").replace("SELECT *", "SELECT count(*), sum(node_id), sum(hops)");
         assertThat(assertions.query(query)).matches("VALUES (BIGINT '40001', BIGINT '60003', BIGINT '60000')");
+    }
+
+    @Test
+    public void testPerLevelIndexCapacity()
+    {
+        Session session = assertions.sessionBuilder()
+                .setSystemProperty("max_recursion_depth", "1")
+                .setSystemProperty("join_max_broadcast_table_size", "160GB")
+                .setSystemProperty("query_max_memory", "320GB")
+                .setSystemProperty("query_max_total_memory", "320GB")
+                .setSystemProperty("query_max_memory_per_node", "320GB")
+                .build();
+        assertThat(searchFrom(plan(session, QUERY.replace("nodes", "at_capacity"))).whereIsInstanceOfAny(TableFunctionProcessorNode.class).findAll()).hasSize(1);
+        assertFallback(session, QUERY.replace("nodes", "over_capacity"));
     }
 
     @Test

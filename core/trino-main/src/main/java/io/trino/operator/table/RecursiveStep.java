@@ -16,6 +16,7 @@ package io.trino.operator.table;
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.ConnectorSession;
@@ -38,6 +39,7 @@ import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
+import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static io.trino.spi.function.table.TableFunctionProcessorState.Blocked.blocked;
 import static io.trino.spi.function.table.TableFunctionProcessorState.Finished.FINISHED;
 import static io.trino.spi.function.table.TableFunctionProcessorState.Processed.produced;
@@ -45,6 +47,7 @@ import static io.trino.spi.function.table.TableFunctionProcessorState.Processed.
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static it.unimi.dsi.fastutil.Hash.DEFAULT_LOAD_FACTOR;
 import static it.unimi.dsi.fastutil.HashCommon.arraySize;
+import static it.unimi.dsi.fastutil.HashCommon.maxFill;
 import static it.unimi.dsi.fastutil.longs.LongArrays.EMPTY_ARRAY;
 import static java.lang.Math.ceilDiv;
 import static java.lang.Math.clamp;
@@ -54,6 +57,9 @@ import static java.util.concurrent.CompletableFuture.completedFuture;
 public final class RecursiveStep
         implements TableFunctionProcessorProvider
 {
+    // The largest power-of-two table supported by fastutil's arraySize is 2^30.
+    public static final int MAX_INDEX_KEYS = maxFill(1 << 30, DEFAULT_LOAD_FACTOR);
+
     public record Handle(int depth)
             implements ConnectorTableFunctionHandle {}
 
@@ -205,19 +211,25 @@ public final class RecursiveStep
             Level current = levels[buildLevel];
             Level previous = levels[buildLevel - 1];
             if (heads == null) {
-                // Pre-size the index for all distinct ids so no resize is needed during insertion.
+                // An underestimated level may have more rows than the index can hold keys.
+                // Duplicate ids still fit because their links are stored separately.
                 int rows = current.size;
-                int capacity = arraySize(rows, DEFAULT_LOAD_FACTOR) + 1;
+                int expectedKeys = min(rows, MAX_INDEX_KEYS);
+                int capacity = arraySize(expectedKeys, DEFAULT_LOAD_FACTOR) + 1;
                 memoryContext.setBytes(retainedSize() + INDEX_SIZE + 2 * sizeOfIntArray(capacity) +
                         sizeOfIntArray(rows) + sizeOfIntArray(previous.size));
-                heads = new Int2IntOpenHashMap(rows);
+                heads = new Int2IntOpenHashMap(expectedKeys);
                 current.nextMatch = new int[rows];
                 previous.firstMatch = new int[previous.size];
             }
             if (indexPosition < current.size) {
                 int position = indexPosition++;
                 if (current.firstMatch == null || current.firstMatch[position] != 0) {
-                    current.nextMatch[position] = heads.put((int) current.ids[position], position + 1);
+                    int id = (int) current.ids[position];
+                    if (heads.size() == MAX_INDEX_KEYS && !heads.containsKey(id)) {
+                        throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Recursive step index cannot exceed %s distinct keys".formatted(MAX_INDEX_KEYS));
+                    }
+                    current.nextMatch[position] = heads.put(id, position + 1);
                 }
                 return;
             }

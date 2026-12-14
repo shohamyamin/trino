@@ -251,7 +251,7 @@ record RecursiveStepPlanner(NodeAndMappings anchor, NodeAndMappings edge, Catalo
             }
             throw e;
         }
-        if (rowCount.isUnknown() || rowCount.getValue() <= 0) {
+        if (rowCount.isUnknown() || rowCount.getValue() <= 0 || rowCount.getValue() > RecursiveStep.MAX_INDEX_KEYS) {
             return false;
         }
         double depth = getMaxRecursionDepth(session);
