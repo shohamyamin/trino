@@ -16,20 +16,26 @@ package io.trino.sql.query;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.SemiJoinNode;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
+import java.util.Optional;
 
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregationFunction;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.semiJoin;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
@@ -48,6 +54,26 @@ public class TestJoin
     public void teardown()
     {
         assertions.close();
+    }
+
+    @Test
+    public void testJoinWithDistinctBuild()
+    {
+        assertions.assertQueryAndPlan(
+                """
+                SELECT a
+                FROM (VALUES 1, 1, 2, 3, 4, 5, NULL) l(a)
+                JOIN (SELECT DISTINCT b FROM (VALUES 1, 1, 3, 5, NULL) t(b)) r ON a = b
+                """,
+                "VALUES 1, 1, 3, 5",
+                anyTree(filter(
+                        new Reference(BOOLEAN, "match"),
+                        semiJoin("a",
+                                "b",
+                                "match",
+                                Optional.of(SemiJoinNode.DistributionType.REPLICATED),
+                                anyTree(values("a")),
+                                values("b")))));
     }
 
     @Test

@@ -26,6 +26,8 @@ import io.trino.spi.security.Identity;
 import io.trino.spi.security.ViewExpression;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.VarcharType;
+import io.trino.sql.planner.assertions.PlanMatchPattern;
+import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
 import io.trino.testing.TestingAccessControlManager;
@@ -48,6 +50,11 @@ import static io.trino.spi.StandardErrorCode.INVALID_ROW_FILTER;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
+import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -218,6 +225,45 @@ public class TestRowFilter
                         .expression("EXISTS (SELECT 1 FROM nation WHERE nationkey = orderkey)")
                         .build());
         assertThat(assertions.query("SELECT count(*) FROM orders")).matches("VALUES BIGINT '7'");
+    }
+
+    @Test
+    public void testMembershipFilterOnEachSideOfLeftJoins()
+    {
+        for (String expression : ImmutableList.of(
+                "EXISTS (SELECT 1 FROM nation WHERE nationkey = orderkey AND regionkey = 1)",
+                "orderkey IN (SELECT nationkey FROM nation WHERE regionkey = 1)")) {
+            accessControl.reset();
+            accessControl.rowFilter(
+                    new QualifiedObjectName(LOCAL_CATALOG, "tiny", "orders"),
+                    USER,
+                    ViewExpression.builder()
+                            .catalog(LOCAL_CATALOG)
+                            .schema("tiny")
+                            .expression(expression)
+                            .build());
+
+            PlanMatchPattern filteredOrders = anyTree(node(
+                    SemiJoinNode.class,
+                    anyTree(tableScan("orders")),
+                    anyTree(tableScan("nation")))
+                    .with(SemiJoinNode.class, node -> node.getDynamicFilterId().isPresent()));
+            assertThat(assertions.query(
+                    """
+                    SELECT a.orderkey, b.orderkey, c.orderkey
+                    FROM orders a
+                    LEFT JOIN orders b ON a.orderkey + 1 = b.orderkey
+                    LEFT JOIN orders c ON a.orderkey + 2 = c.orderkey
+                    """))
+                    .matches("VALUES (BIGINT '1', BIGINT '2', BIGINT '3'), (2, 3, NULL), (3, NULL, NULL)")
+                    .matches(anyTree(join(LEFT, outer -> outer
+                            .ignoreEquiCriteria()
+                            .left(anyTree(join(LEFT, inner -> inner
+                                    .ignoreEquiCriteria()
+                                    .left(filteredOrders)
+                                    .right(filteredOrders))))
+                            .right(filteredOrders))));
+        }
     }
 
     @Test

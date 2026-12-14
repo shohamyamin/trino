@@ -244,6 +244,7 @@ import io.trino.sql.planner.iterative.rule.TransformCorrelatedScalarSubquery;
 import io.trino.sql.planner.iterative.rule.TransformCorrelatedSingleRowSubqueryToProject;
 import io.trino.sql.planner.iterative.rule.TransformExistsApplyToCorrelatedJoin;
 import io.trino.sql.planner.iterative.rule.TransformFilteringSemiJoinToInnerJoin;
+import io.trino.sql.planner.iterative.rule.TransformJoinWithDistinctBuildToSemiJoin;
 import io.trino.sql.planner.iterative.rule.TransformUncorrelatedInPredicateSubqueryToSemiJoin;
 import io.trino.sql.planner.iterative.rule.TransformUncorrelatedSubqueryToJoin;
 import io.trino.sql.planner.iterative.rule.UnwrapAtTimeZoneInComparison;
@@ -904,6 +905,8 @@ public class PlanOptimizers
                         // PushJoinIntoTableScan must run after ReorderJoins (and DetermineJoinDistributionType)
                         // otherwise too early pushdown could prevent optimal plan from being selected.
                         .add(new PushJoinIntoTableScan(plannerContext))
+                        // Must run after join distribution and the last TransformFilteringSemiJoinToInnerJoin, but before AddExchanges.
+                        .add(new TransformJoinWithDistinctBuildToSemiJoin(plannerContext.getTypeOperators()))
                         // DetermineTableScanNodePartitioning is needed to ensure all table handles have proper partitioning determined
                         // Must run before AddExchanges
                         .add(new DetermineTableScanNodePartitioning(metadata, nodePartitioningManager, taskCountEstimator))

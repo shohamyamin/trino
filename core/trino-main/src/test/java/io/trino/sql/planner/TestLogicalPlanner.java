@@ -178,6 +178,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.unnest;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.valuesOf;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.windowFunction;
+import static io.trino.sql.planner.assertions.SemiJoinDynamicFilterProducer.dynamicFilter;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
@@ -2045,21 +2046,43 @@ public class TestLogicalPlanner
     public void testFilteringSemiJoinRewriteToInnerJoin()
     {
         assertPlan(
-                "SELECT custkey FROM orders WHERE custkey IN (SELECT custkey FROM customer)",
+                "SELECT custkey FROM orders WHERE custkey IN (SELECT custkey FROM orders)",
                 any(
                         join(INNER, builder -> builder
-                                .equiCriteria("ORDER_CUSTKEY", "CUSTOMER_CUSTKEY")
+                                .equiCriteria("ORDER_CUSTKEY", "BUILD_CUSTKEY")
                                 .left(
                                         anyTree(
                                                 tableScan("orders", ImmutableMap.of("ORDER_CUSTKEY", "custkey"))))
                                 .right(
                                         aggregation(
-                                                singleGroupingSet("CUSTOMER_CUSTKEY"),
+                                                singleGroupingSet("BUILD_CUSTKEY"),
                                                 ImmutableMap.of(),
                                                 Optional.empty(),
                                                 FINAL,
                                                 anyTree(
-                                                        tableScan("customer", ImmutableMap.of("CUSTOMER_CUSTKEY", "custkey"))))))));
+                                                        tableScan("orders", ImmutableMap.of("BUILD_CUSTKEY", "custkey"))))))));
+    }
+
+    @Test
+    public void testFilteringSemiJoinWithHighCardinalityBuild()
+    {
+        assertDistributedPlan(
+                "SELECT custkey FROM orders WHERE custkey IN (SELECT custkey FROM customer)",
+                anyTree(filter(
+                        new Reference(BOOLEAN, "match"),
+                        semiJoin("probe",
+                                "build",
+                                "match",
+                                dynamicFilter("DF"),
+                                Optional.of(DistributionType.REPLICATED),
+                                filter(
+                                        TRUE,
+                                        dynamicFilters -> dynamicFilters.addConsumer(consumer -> consumer.alias("DF").expression(BIGINT, "probe")),
+                                        tableScan("orders", ImmutableMap.of("probe", "custkey"))),
+                                exchange(LOCAL, GATHER,
+                                        exchange(REMOTE,
+                                                REPLICATE,
+                                                tableScan("customer", ImmutableMap.of("build", "custkey"))))))));
     }
 
     @Test
