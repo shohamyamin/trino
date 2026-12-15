@@ -132,7 +132,8 @@ public class TestRecursiveTraversal
     @Test
     public void testMultipleReferences()
     {
-        String query = QUERY.replace("SELECT * FROM subtree", """
+        String query = QUERY.replace("SELECT * FROM subtree",
+                """
                 SELECT count(*)
                 FROM (SELECT root_id FROM subtree WHERE depth = 1) l
                 FULL OUTER JOIN (SELECT root_id FROM subtree WHERE depth = 2) r ON l.root_id = r.root_id

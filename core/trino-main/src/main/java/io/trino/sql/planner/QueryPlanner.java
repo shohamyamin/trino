@@ -284,6 +284,8 @@ class QueryPlanner
         NodeAndMappings disambiguatedAnchorPlan = disambiguateOutputs(prunedAnchorPlan, symbolAllocator, idAllocator);
         anchorPlan = new RelationPlan(disambiguatedAnchorPlan.getNode(), analysis.getScope(query), disambiguatedAnchorPlan.getFields(), outerContext);
 
+        recursionSteps.add(copy(anchorPlan.getRoot(), anchorPlan.getFieldMappings()));
+
         // plan recursion step
         Relation recursionStepRelation = union.getRelations().get(1);
         RelationPlan recursionStepPlan = new RelationPlanner(
@@ -308,7 +310,6 @@ class QueryPlanner
             }
         }
 
-        recursionSteps.add(copy(anchorPlan.getRoot(), anchorPlan.getFieldMappings()));
         if (types == null) {
             coercedRecursionStep = pruneInvisibleFields(recursionStepPlan, idAllocator);
         }
